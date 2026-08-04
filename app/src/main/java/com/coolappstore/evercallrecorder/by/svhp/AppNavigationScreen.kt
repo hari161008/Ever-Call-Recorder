@@ -85,7 +85,7 @@ private fun popExitTransition() =
     fadeOut(tween(DURATION_OUT - 40, easing = NavEasing))
 
 @Composable
-fun AppNavigationScreen() {
+fun AppNavigationScreen(openSettingsDirectly: Boolean = false) {
     val activityContext = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val appNavViewModel: AppNavigationViewModel = viewModel()
@@ -96,14 +96,24 @@ fun AppNavigationScreen() {
     val isAppLockUnlocked by appLockViewModel.isUnlocked.collectAsState()
     val preferences = settingsViewModel.preferences
 
-    var subScreen by rememberSaveable { mutableStateOf(SubScreen.None) }
+    var subScreen by rememberSaveable { mutableStateOf(if (openSettingsDirectly) SubScreen.Settings else SubScreen.None) }
     var selectedRecording by remember { mutableStateOf<RecordingItem?>(null) }
     var highlightQuery by remember { mutableStateOf("") }
     var webViewUrl by remember { mutableStateOf("") }
     var webViewEnableDownloads by remember { mutableStateOf(false) }
     var webViewBottomPadding by remember { mutableStateOf(24) } // dp value
 
-    val goBack: () -> Unit = { subScreen = SubScreen.None }
+    val goBack: () -> Unit = {
+        // When this Activity was launched to jump straight to Settings (e.g. via
+        // MainActivity.EXTRA_OPEN_SETTINGS, or Android's own "Additional settings in the app"
+        // shortcut), pressing back from Settings should finish the Activity rather than falling
+        // back to the Home screen the user never actually opened.
+        if (subScreen == SubScreen.Settings && openSettingsDirectly) {
+            (activityContext as? Activity)?.finish()
+        } else {
+            subScreen = SubScreen.None
+        }
+    }
 
     // ── Auto update check on startup ──────────────────────────────────────────
     var showAutoUpdateDialog    by remember { mutableStateOf(false) }
@@ -291,13 +301,15 @@ fun AppNavigationScreen() {
                       (preferences.getThemeMode() == AppPreferences.ThemeMode.AUTO_WB && systemIsDark)
     val resolvedAccentArgb: Int? = if (!isDynamicColor) accentArgb else null
     val resolvedDynamicColor = isDynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    val fontFamily = remember(settingsUpdateTrigger) { preferences.getCustomFontFamily() }
 
     ShizucallrecorderTheme(
         darkTheme    = darkTheme,
         dynamicColor = resolvedDynamicColor,
         accentArgb   = resolvedAccentArgb,
         isPureWhite  = isPureWhite,
-        isPureBlack  = isPureBlack
+        isPureBlack  = isPureBlack,
+        fontFamily   = fontFamily
     ) {
         // ── Fix status bar icon colours to match in-app theme ─────────────
         val view = LocalView.current

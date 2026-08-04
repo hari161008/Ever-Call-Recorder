@@ -17,11 +17,13 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.coolappstore.evercallrecorder.by.svhp.data.AppPreferences
 import com.coolappstore.evercallrecorder.by.svhp.system.storage.SafHelper
+import com.coolappstore.evercallrecorder.by.svhp.utils.RecordingFileNameFormatter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -62,6 +64,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val _allRecordings = MutableStateFlow<List<RecordingItem>>(emptyList())
     private val _isLoading     = MutableStateFlow(false)
     val isLoading: StateFlow<Boolean> = _isLoading
+    // Public read-only view of every recording on disk (unfiltered by searchQuery/filterTab),
+    // used by the dialer's own global search screen to search recording notes.
+    val allRecordings: StateFlow<List<RecordingItem>> = _allRecordings
 
     val sortConfig = MutableStateFlow(
         run {
@@ -125,15 +130,35 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteSelected(context: Context) {
         viewModelScope.launch(Dispatchers.IO) {
             val toDelete = selectedUris.value.toSet()
+            val itemsByUri = _allRecordings.value.associateBy { it.uri }
+            // Bug fix: this used to fire-and-forget SafHelper.deleteRecording() and then remove
+            // every selected item from the list regardless of whether the delete actually
+            // succeeded. If the underlying delete silently failed, the file stayed on disk but
+            // the app acted like it was gone — so it would reappear the next time the list was
+            // reloaded (looking like recordings can't be permanently deleted). We now only purge
+            // notes/favourites and drop an item from the list when its file was actually removed.
+            val actuallyDeleted = mutableSetOf<Uri>()
             toDelete.forEach { uri ->
-                runCatching { SafHelper.deleteRecording(context, uri) }
-                notesPrefs.edit().remove(uri.toString()).apply()
-                favPrefs.edit().remove(uri.toString()).apply()
+                val deleted = runCatching { SafHelper.deleteRecording(context, uri) }.getOrDefault(false)
+                if (deleted) {
+                    actuallyDeleted.add(uri)
+                    notesPrefs.edit().remove(uri.toString()).apply()
+                    favPrefs.edit().remove(uri.toString()).apply()
+                    itemsByUri[uri]?.let { deleteIntegratedContactNoteIfNeeded(context, it.phoneNumber) }
+                }
             }
             withContext(Dispatchers.Main) {
-                selectedUris.value = emptySet()
-                _allRecordings.value = _allRecordings.value.filter { it.uri !in toDelete }
+                selectedUris.value = selectedUris.value - actuallyDeleted
+                _allRecordings.value = _allRecordings.value.filter { it.uri !in actuallyDeleted }
                 applyFilters()
+                if (preferences.isShowToastsEnabled() && actuallyDeleted.size < toDelete.size) {
+                    val failed = toDelete.size - actuallyDeleted.size
+                    android.widget.Toast.makeText(
+                        context,
+                        "Failed to delete $failed recording${if (failed != 1) "s" else ""}",
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                }
             }
         }
     }
@@ -150,14 +175,23 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteRecording(context: Context, item: RecordingItem) {
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                SafHelper.deleteRecording(context, item.uri)
+            // Bug fix: same root cause as deleteSelected() above — only treat the recording as
+            // gone (dropping it from the list, clearing its note/favourite) if the file was
+            // actually deleted. Previously this always removed it from the UI, so a failed
+            // delete left the file behind and it would silently reappear on the next load.
+            val deleted = runCatching { SafHelper.deleteRecording(context, item.uri) }.getOrDefault(false)
+            if (deleted) {
+                notesPrefs.edit().remove(item.uri.toString()).apply()
+                favPrefs.edit().remove(item.uri.toString()).apply()
+                deleteIntegratedContactNoteIfNeeded(context, item.phoneNumber)
             }
-            notesPrefs.edit().remove(item.uri.toString()).apply()
-            favPrefs.edit().remove(item.uri.toString()).apply()
             withContext(Dispatchers.Main) {
-                _allRecordings.value = _allRecordings.value.filter { it.uri != item.uri }
-                applyFilters()
+                if (deleted) {
+                    _allRecordings.value = _allRecordings.value.filter { it.uri != item.uri }
+                    applyFilters()
+                } else if (preferences.isShowToastsEnabled()) {
+                    android.widget.Toast.makeText(context, "Failed to delete recording", android.widget.Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -322,6 +356,16 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun isFavourite(uri: Uri) = favPrefs.getBoolean(uri.toString(), false)
 
+    /**
+     * This standalone app has no "Notes" section or cross-app note integration (that's an Ever
+     * Dialer-only feature bridging its own Notes screen with this module's recordings), so
+     * there's nothing to keep in sync when a recording is deleted. Kept as a no-op so the call
+     * sites don't need separate handling.
+     */
+    private fun deleteIntegratedContactNoteIfNeeded(context: Context, phoneNumber: String) {
+        // No-op in the standalone app.
+    }
+
     private fun loadRecordings() {
         viewModelScope.launch {
             _isLoading.value = true
@@ -393,17 +437,40 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         entries.mapNotNull { entry ->
             val name     = entry.name
             val ext      = name.substringAfterLast('.', "")
-            val baseName = name.substringBeforeLast('.')
+            var baseName = name.substringBeforeLast('.')
+
+            // Strip the hidden phone-number suffix (see RecordingFileNameFormatter.formatFileName)
+            // before running the template parser below, so it doesn't confuse the field matching,
+            // and remember the number it carried — this is the number we fall back to whenever the
+            // visible template itself doesn't expose one.
+            val hiddenPhoneNumber = extractHiddenPhoneSuffix(baseName)
+            if (hiddenPhoneNumber != null) {
+                baseName = baseName.substringBeforeLast(RecordingFileNameFormatter.HIDDEN_NUMBER_MARKER)
+            }
+
             val parsed   = parseFilenameWithTemplate(baseName, template)
             val date        = parseDate(parsed.dateStr)
-            val phoneNumber = parsed.phoneNumber.trim().ifBlank { "Unknown" }
+            // Bug fix: previously this only ever fell back to "Unknown" when the template simply
+            // didn't produce a phone number (e.g. the default "{contact_name}_{date}_{direction}"
+            // template never includes one at all), which is exactly what made the player and the
+            // recordings list permanently show "Unknown" for the number — and, since contact name/
+            // photo lookups both key off that number, the contact's saved photo (and sometimes name)
+            // disappeared right along with it. The hidden suffix recovered above now supplies the
+            // real number in that case.
+            val phoneNumber = parsed.phoneNumber.trim().ifBlank { hiddenPhoneNumber ?: "" }.ifBlank { "Unknown" }
             // Prefer contact name embedded in filename (if template uses {contact_name}),
-            // then fall back to a live contacts-db lookup.
+            // then fall back to a live contacts-db lookup by phone number.
+            //
+            // Bug fix: previously this only ever consulted contactFromFile/resolveContactName
+            // when phoneNumber != "Unknown", which meant a contact name embedded directly in
+            // the filename (via {contact_name}) was thrown away and shown as "Unknown" on any
+            // template that doesn't also include {phone_number} — e.g. the default template.
+            // contactFromFile is now checked first, independent of whether a phone number was
+            // parsed, and the live lookup is only attempted when we actually have a number.
             val contactFromFile = if (template.contains("{contact_name}"))
                 parsed.contactName.ifBlank { null } else null
-            val contactName = if (phoneNumber != "Unknown")
-                contactFromFile ?: resolveContactName(context, phoneNumber)
-            else null
+            val contactName = contactFromFile
+                ?: if (phoneNumber != "Unknown") resolveContactName(context, phoneNumber) else null
             val noteText = notesPrefs.getString(entry.uri.toString(), "") ?: ""
             val fileSize = entry.length
             val durationMs = resolveAudioDuration(context, entry.uri, fileSize)
@@ -421,6 +488,19 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 noteText    = noteText
             )
         }
+    }
+
+    /**
+     * Recovers the real phone number hidden by [RecordingFileNameFormatter.formatFileName] when the
+     * user's visible file name template doesn't include {phone_number}. Returns null when the
+     * marker isn't present (e.g. legacy recordings made before this fix, or templates that already
+     * include {phone_number} and so never got the hidden suffix in the first place).
+     */
+    private fun extractHiddenPhoneSuffix(baseName: String): String? {
+        val markerIndex = baseName.lastIndexOf(RecordingFileNameFormatter.HIDDEN_NUMBER_MARKER)
+        if (markerIndex < 0) return null
+        val suffix = baseName.substring(markerIndex + RecordingFileNameFormatter.HIDDEN_NUMBER_MARKER.length)
+        return suffix.trim().ifBlank { null }
     }
 
     // ── Template-aware filename parser ────────────────────────────────────────
@@ -515,12 +595,47 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun resolveContactName(context: Context, phoneNumber: String): String? {
         return try {
-            val lookupUri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, phoneNumber)
+            // The raw phone number parsed from a recording's filename can still contain
+            // formatting characters (spaces, dashes, parentheses, etc). Passing that raw
+            // string straight into PhoneLookup's filter URI makes the underlying loose
+            // number-matching unreliable, and it can end up matching a *different*
+            // contact that merely shares some of the same digits — which is exactly why
+            // the wrong contact name/photo could show up for a recording. Normalising the
+            // number first (digits only, keeping a leading '+') and safely encoding it
+            // before appending it to the URI ensures each recording is looked up against
+            // its own, correct number.
+            val normalized = com.coolappstore.evercallrecorder.by.svhp.utils.PhoneNumberManager.normalisePhoneNumber(phoneNumber)
+            if (normalized.isBlank()) return null
+            val lookupUri = Uri.withAppendedPath(
+                ContactsContract.PhoneLookup.CONTENT_FILTER_URI,
+                Uri.encode(normalized)
+            )
             context.contentResolver.query(
                 lookupUri,
-                arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME),
+                arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME, ContactsContract.PhoneLookup.NUMBER),
                 null, null, null
-            )?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use null
+                // Defensive check: only trust the match if the returned contact number
+                // actually shares the normalized digits with the number we looked up,
+                // guarding against loose-match false positives returning an unrelated contact.
+                //
+                // Bug fix: this used to also treat a *blank/unverifiable* matchedNumber as
+                // automatically "plausible", which is backwards — if PhoneLookup's loose
+                // matching returns a result we can't actually verify against our own query
+                // number, that's exactly the case that should be rejected, not trusted. That
+                // loophole is what let an unrelated contact's name get shown for a recording
+                // (a "misplaced" contact name). Both digit strings are already guaranteed
+                // non-blank at this point (queryDigits comes from a normalized, non-blank
+                // number; matchedNumber blank now falls through to "not plausible" instead).
+                val matchedNumber = runCatching { cursor.getString(cursor.getColumnIndexOrThrow(ContactsContract.PhoneLookup.NUMBER)) }.getOrNull()
+                val matchedDigits = matchedNumber?.filter { it.isDigit() }.orEmpty()
+                val queryDigits   = normalized.filter { it.isDigit() }
+                val isPlausibleMatch = matchedDigits.isNotEmpty() && queryDigits.isNotEmpty() &&
+                    (matchedDigits.endsWith(queryDigits.takeLast(7)) || queryDigits.endsWith(matchedDigits.takeLast(7)))
+                if (!isPlausibleMatch) return@use null
+                cursor.getString(cursor.getColumnIndexOrThrow(ContactsContract.PhoneLookup.DISPLAY_NAME))
+            }
         } catch (_: Exception) { null }
     }
 
@@ -589,14 +704,25 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         if (urisToDelete.isEmpty()) return
 
         // Delete works uniformly across SAF-folder and private-storage recordings.
+        // Bug fix: only drop items whose file actually got deleted — see deleteRecording()/
+        // deleteSelected() above for why blindly trusting the call here let "deleted" recordings
+        // keep reappearing.
+        val itemsByUri = working.associateBy { it.uri }
+        val actuallyDeleted = mutableSetOf<Uri>()
         urisToDelete.forEach { uri ->
-            runCatching { SafHelper.deleteRecording(context, uri) }
-            notesPrefs.edit().remove(uri.toString()).apply()
-            favPrefs.edit().remove(uri.toString()).apply()
+            val deleted = runCatching { SafHelper.deleteRecording(context, uri) }.getOrDefault(false)
+            if (deleted) {
+                actuallyDeleted.add(uri)
+                notesPrefs.edit().remove(uri.toString()).apply()
+                favPrefs.edit().remove(uri.toString()).apply()
+                itemsByUri[uri]?.let { deleteIntegratedContactNoteIfNeeded(context, it.phoneNumber) }
+            }
         }
 
+        if (actuallyDeleted.isEmpty()) return
+
         withContext(Dispatchers.Main) {
-            _allRecordings.value = _allRecordings.value.filter { it.uri !in urisToDelete }
+            _allRecordings.value = _allRecordings.value.filter { it.uri !in actuallyDeleted }
             applyFilters()
         }
     }
@@ -605,16 +731,27 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun loadContactPhoto(context: Context, phoneNumber: String): ImageBitmap? =
         withContext(Dispatchers.IO) {
             try {
+                // See resolveContactName() for why the number must be normalized and
+                // encoded before being appended to the PhoneLookup URI — otherwise a
+                // recording can end up showing a different contact's photo.
+                val normalized = com.coolappstore.evercallrecorder.by.svhp.utils.PhoneNumberManager.normalisePhoneNumber(phoneNumber)
+                if (normalized.isBlank()) return@withContext null
                 val lookupUri = Uri.withAppendedPath(
-                    ContactsContract.PhoneLookup.CONTENT_FILTER_URI, phoneNumber
+                    ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(normalized)
                 )
                 context.contentResolver.query(
                     lookupUri,
-                    arrayOf(ContactsContract.PhoneLookup.PHOTO_URI),
+                    arrayOf(ContactsContract.PhoneLookup.PHOTO_URI, ContactsContract.PhoneLookup.NUMBER),
                     null, null, null
                 )?.use { cursor ->
                     if (!cursor.moveToFirst()) return@withContext null
-                    val photoUriStr = cursor.getString(0) ?: return@withContext null
+                    val matchedNumber = runCatching { cursor.getString(cursor.getColumnIndexOrThrow(ContactsContract.PhoneLookup.NUMBER)) }.getOrNull()
+                    val matchedDigits = matchedNumber?.filter { it.isDigit() }.orEmpty()
+                    val queryDigits   = normalized.filter { it.isDigit() }
+                    val isPlausibleMatch = matchedDigits.isNotEmpty() && queryDigits.isNotEmpty() &&
+                        (matchedDigits.endsWith(queryDigits.takeLast(7)) || queryDigits.endsWith(matchedDigits.takeLast(7)))
+                    if (!isPlausibleMatch) return@withContext null
+                    val photoUriStr = cursor.getString(cursor.getColumnIndexOrThrow(ContactsContract.PhoneLookup.PHOTO_URI)) ?: return@withContext null
                     val stream = context.contentResolver.openInputStream(Uri.parse(photoUriStr))
                         ?: return@withContext null
                     BitmapFactory.decodeStream(stream)?.asImageBitmap()

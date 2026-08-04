@@ -85,8 +85,30 @@ object AppLogger {
         get() {
             // The main process name accurately matches the APPLICATION_ID.
             // Any other process (Shizuku, :remote service, etc.) will have a different or suffixed name.
-            return android.app.Application.getProcessName() != BuildConfig.APPLICATION_ID
+            // If the process name can't be resolved at all (e.g. Shizuku's app_process-hosted
+            // ShellService, which isn't attached to a normal ActivityThread), treat it as remote —
+            // only the main app process reliably resolves its own name.
+            val currentProcessName = currentProcessNameCompat()
+            return currentProcessName == null || currentProcessName != BuildConfig.APPLICATION_ID
         }
+
+    /**
+     * Returns the current process name in a way that's safe across all supported API levels.
+     * [android.app.Application.getProcessName] only exists on API 28+, but this app supports
+     * minSdk 26, so calling it unconditionally throws [NoSuchMethodError] on Android 8.0/8.1
+     * devices and crashes the app immediately on every launch. We fall back to reading
+     * /proc/self/cmdline (available since the earliest Android versions) on older API levels.
+     */
+    private fun currentProcessNameCompat(): String? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            return android.app.Application.getProcessName()
+        }
+        return try {
+            File("/proc/self/cmdline").readText().trim { it <= ' ' || it == '\u0000' }
+        } catch (e: Exception) {
+            null
+        }
+    }
 
     /**
      * Helper to gracefully determine if log redaction is active without relying solely on AppPreferences,
@@ -94,6 +116,32 @@ object AppLogger {
      */
     private val isRedactionEnabled: Boolean
         get() = if (isRemoteProcess) remoteRedactionEnabled else prefs?.isDebugEnabled() != true
+
+    /**
+     * Extracts the calling class name from the current thread stack trace.
+     * Used by the tag-less v/d/i/w/e overloads so call sites don't need to declare their own TAG constant.
+     */
+    private fun getCallerTag(): String {
+        val stackTrace = Throwable().stackTrace
+        val loggerClassName = AppLogger::class.java.name
+
+        for (element in stackTrace) {
+            val className = element.className
+            // Skip AppLogger itself and anything outside the app's package (e.g., system or library classes)
+            if (className.startsWith(BuildConfig.APPLICATION_ID) && className != loggerClassName) {
+                var simpleName = className.substringAfterLast('.')
+
+                // Strip anonymous class suffixes (e.g., MyClass$1)
+                val dollarIndex = simpleName.indexOf('$')
+                if (dollarIndex > 0) {
+                    simpleName = simpleName.substring(0, dollarIndex)
+                }
+
+                return simpleName
+            }
+        }
+        return TAG
+    }
 
     /**
      * An AIDL stub implementation acting as an IPC hook.
@@ -251,12 +299,18 @@ object AppLogger {
         logInternal("V", tag, finalMessage, t)
     }
 
+    /** Logs a Verbose level message, auto-detecting the caller's class name as the tag. */
+    fun v(message: String, t: Throwable? = null) { v(getCallerTag(), message, t) }
+
     /** Logs a Debug level message and optionally its throwable trace. */
     fun d(tag: String, message: String, t: Throwable? = null) {
         val finalMessage = if (isRedactionEnabled) redact(message) else message
         if (t != null) Log.d(tag, finalMessage, t) else Log.d(tag, finalMessage)
         logInternal("D", tag, finalMessage, t)
     }
+
+    /** Logs a Debug level message, auto-detecting the caller's class name as the tag. */
+    fun d(message: String, t: Throwable? = null) { d(getCallerTag(), message, t) }
 
     /** Logs an Info level message and optionally its throwable trace. */
     fun i(tag: String, message: String, t: Throwable? = null) {
@@ -265,6 +319,9 @@ object AppLogger {
         logInternal("I", tag, finalMessage, t)
     }
 
+    /** Logs an Info level message, auto-detecting the caller's class name as the tag. */
+    fun i(message: String, t: Throwable? = null) { i(getCallerTag(), message, t) }
+
     /** Logs a Warning level message and optionally its throwable trace. */
     fun w(tag: String, message: String, t: Throwable? = null) {
         val finalMessage = if (isRedactionEnabled) redact(message) else message
@@ -272,12 +329,18 @@ object AppLogger {
         logInternal("W", tag, finalMessage, t)
     }
 
+    /** Logs a Warning level message, auto-detecting the caller's class name as the tag. */
+    fun w(message: String, t: Throwable? = null) { w(getCallerTag(), message, t) }
+
     /** Logs an Error level message and optionally its throwable trace. */
     fun e(tag: String, message: String, t: Throwable? = null) {
         val finalMessage = if (isRedactionEnabled) redact(message) else message
         if (t != null) Log.e(tag, finalMessage, t) else Log.e(tag, finalMessage)
         logInternal("E", tag, finalMessage, t)
     }
+
+    /** Logs an Error level message, auto-detecting the caller's class name as the tag. */
+    fun e(message: String, t: Throwable? = null) { e(getCallerTag(), message, t) }
 
     /** Logs a "What a Terrible Failure" (assert) message and optionally its throwable trace. */
     fun wtf(tag: String, message: String, t: Throwable? = null) {

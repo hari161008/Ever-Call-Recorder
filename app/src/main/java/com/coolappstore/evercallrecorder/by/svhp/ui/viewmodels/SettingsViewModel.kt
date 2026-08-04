@@ -27,8 +27,10 @@ import com.coolappstore.evercallrecorder.by.svhp.utils.AppLogger
 enum class DebugAction { RINGING, OFFHOOK, IDLE }
 
 interface SettingsActions {
+    fun setCallRecordingEnabled(enabled: Boolean)
     fun setAutoRecordIncoming(enabled: Boolean)
     fun setAutoRecordOutgoing(enabled: Boolean)
+    fun setRecordOnAnswer(enabled: Boolean)
     fun setVibrationEnabled(enabled: Boolean)
     fun setIgnoreAnonymousIncoming(enabled: Boolean)
     fun setIgnoreCrossCountryIncoming(enabled: Boolean)
@@ -41,6 +43,7 @@ interface SettingsActions {
     fun setThemeMode(mode: AppPreferences.ThemeMode)
     fun setDynamicColorEnabled(enabled: Boolean)
     fun setShowToastsEnabled(enabled: Boolean)
+    fun setRecordingNotificationsEnabled(enabled: Boolean)
     fun setAppLanguage(languageCode: String)
     fun setLoggingEnabled(enabled: Boolean)
     fun setDebugEnabled(enabled: Boolean)
@@ -67,6 +70,10 @@ interface SettingsActions {
     fun disableAppLock()
     fun verifyAppLockSecret(secret: String): Boolean
     fun setRecordCallsFromApp(target: com.coolappstore.evercallrecorder.by.svhp.services.call.AppCallTarget, enabled: Boolean)
+    fun setCallDetectionMode(mode: AppPreferences.CallDetectionMode)
+    fun setPostRecordingFileActionsNotificationEnabled(enabled: Boolean)
+    fun hasManageOngoingCallsPermission(): Boolean
+    fun grantInCallServicePermission(onResult: (Boolean) -> Unit)
 }
 
 class SettingsViewModel(application: Application) : AndroidViewModel(application), SettingsActions {
@@ -97,8 +104,10 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun refresh() { _updateTrigger.update { it + 1 } }
 
+    override fun setCallRecordingEnabled(enabled: Boolean) { preferences.setCallRecordingEnabled(enabled); refresh() }
     override fun setAutoRecordIncoming(enabled: Boolean) { preferences.setAutoRecordIncomingEnabled(enabled); refresh() }
     override fun setAutoRecordOutgoing(enabled: Boolean) { preferences.setAutoRecordOutgoingEnabled(enabled); refresh() }
+    override fun setRecordOnAnswer(enabled: Boolean) { preferences.setRecordOnAnswerEnabled(enabled); refresh() }
     override fun setVibrationEnabled(enabled: Boolean) { preferences.setVibrationEnabled(enabled); refresh() }
     override fun setIgnoreAnonymousIncoming(enabled: Boolean) {
         preferences.setIgnoreAnonymousIncomingEnabled(enabled)
@@ -120,6 +129,12 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     override fun setThemeMode(mode: AppPreferences.ThemeMode) { preferences.setThemeMode(mode); refresh() }
     override fun setDynamicColorEnabled(enabled: Boolean) { preferences.setDynamicColorEnabled(enabled); refresh() }
     override fun setShowToastsEnabled(enabled: Boolean) { preferences.setShowToastsEnabled(enabled); refresh() }
+    override fun setRecordingNotificationsEnabled(enabled: Boolean) {
+        preferences.setRecordingNotificationsEnabled(enabled)
+        com.coolappstore.evercallrecorder.by.svhp.services.recording.RecordingNotificationHelper(getApplication())
+            .createNotificationChannels()
+        refresh()
+    }
     override fun setAccentColor(argb: Int) { preferences.setAccentColor(argb); refresh() }
     override fun setAutoDeleteByTimeEnabled(enabled: Boolean)  { preferences.setAutoDeleteByTimeEnabled(enabled); refresh() }
     override fun setAutoDeleteByTimeValue(value: Int)          { preferences.setAutoDeleteByTimeValue(value); refresh() }
@@ -170,6 +185,39 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     override fun exportLogs(uri: android.net.Uri) {
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             AppLogger.exportReport(appContext, uri)
+        }
+    }
+    override fun setCallDetectionMode(mode: AppPreferences.CallDetectionMode) { preferences.setCallDetectionMode(mode); refresh() }
+    override fun setPostRecordingFileActionsNotificationEnabled(enabled: Boolean) { preferences.setPostRecordingFileActionsNotificationEnabled(enabled); refresh() }
+    override fun hasManageOngoingCallsPermission(): Boolean =
+        com.coolappstore.evercallrecorder.by.svhp.system.permissions.PermissionChecks.hasManageOngoingCallsPermission(appContext)
+
+    /**
+     * Grants the MANAGE_ONGOING_CALLS AppOp to this app through Shizuku, so the OS accepts binding
+     * [com.coolappstore.evercallrecorder.by.svhp.services.call.AppInCallService]. Requires Shizuku
+     * to be installed and its permission already granted (same requirement as recording itself).
+     */
+    override fun grantInCallServicePermission(onResult: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val manager = com.coolappstore.evercallrecorder.by.svhp.integrations.shizuku.ShizukuConnectionManager(appContext)
+            try {
+                if (!com.coolappstore.evercallrecorder.by.svhp.integrations.shizuku.ShizukuConnectionManager.isAvailable() ||
+                    !com.coolappstore.evercallrecorder.by.svhp.integrations.shizuku.ShizukuConnectionManager.hasPermission(appContext)
+                ) {
+                    onResult(false)
+                    return@launch
+                }
+                val service = manager.getShellService()
+                val userId = android.os.Process.myUid() / 100000
+                val granted = service.grantAppOpByPackage(appContext.packageName, "MANAGE_ONGOING_CALLS", userId)
+                onResult(granted)
+            } catch (e: Exception) {
+                AppLogger.e("SCR:SettingsViewModel", "Failed to grant MANAGE_ONGOING_CALLS via Shizuku", e)
+                onResult(false)
+            } finally {
+                try { manager.unbind() } catch (_: Exception) {}
+                refresh()
+            }
         }
     }
 }

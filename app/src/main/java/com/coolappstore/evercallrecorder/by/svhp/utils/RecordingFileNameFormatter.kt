@@ -53,17 +53,28 @@ object RecordingFileNameFormatter {
      * @param metadata Defines the main properties (direction, phone number, cross country).
      * @param codec The selected ScrcpyAudioCodec used to determine the file extension.
      * @param customFormat An optional custom format string to use instead of the one from preferences. Useful for testing or one-off formatting without changing user settings.
+     * @param startTimeMillis The moment the recording actually started, used for the {date} placeholder.
+     *   Bug fix: this used to always stamp the filename with `Date()` — "right now" at the moment
+     *   [formatFileName] runs. That's correct the first time (right when the recording starts),
+     *   but this function is also called a second time, *after the call has ended*, to rename a
+     *   recording whose phone number wasn't known yet (anonymous-number fallback). Recomputing
+     *   `Date()` there stamped the file with the call's *end* time instead of when the recording
+     *   actually began, which is what made the recordings list show the wrong (ending) time.
+     *   Callers doing that later rename must now pass the original start time back in explicitly
+     *   so the visible date never changes after the fact. Defaults to "now" for the normal,
+     *   record-starts-right-now call site.
      * @return A filesystem-safe filename string.
      */
     fun formatFileName(
         context: Context,
         metadata: RecordingMetadata,
         codec: ScrcpyAudioCodec,
-        customFormat: String? = null
+        customFormat: String? = null,
+        startTimeMillis: Long = System.currentTimeMillis()
     ): String {
         val template = customFormat ?: AppPreferences(context).getFileNameTemplate()
 
-        val dateStr = SimpleDateFormat("yyyyMMdd_HHmmss.SSSZ", Locale.CANADA).format(Date())
+        val dateStr = SimpleDateFormat("yyyyMMdd_HHmmss.SSSZ", Locale.CANADA).format(Date(startTimeMillis))
 
         val directionStr = when (metadata.direction) {
             RecordingDirection.INCOMING -> "in"
@@ -83,37 +94,99 @@ object RecordingFileNameFormatter {
         val baseName = template
             .replace(FileNamePlaceholder.DATE.tag, dateStr)
             .replace(FileNamePlaceholder.DIRECTION.tag, directionStr)
-            .replace(FileNamePlaceholder.PHONE_NUMBER.tag, phoneStr)
-            .replace(FileNamePlaceholder.CONTACT_NAME.tag, contactStr)
+            .replace(FileNamePlaceholder.PHONE_NUMBER.tag, sanitizeForFileName(phoneStr))
+            .replace(FileNamePlaceholder.CONTACT_NAME.tag, sanitizeForFileName(contactStr))
             .replace(FileNamePlaceholder.CROSS_COUNTRY.tag, crossCountryStr)
-            .replace(FileNamePlaceholder.APP_SOURCE.tag, appSourceStr)
+            .replace(FileNamePlaceholder.APP_SOURCE.tag, sanitizeForFileName(appSourceStr))
 
         // Recordings captured from a messaging app's VoIP call (see "Record calls from apps") are always
         // prefixed with the app name, regardless of the user's template, so they are easy to tell apart
         // from normal telephony recordings in file listings even if the template doesn't reference {app_source}.
-        val finalName = if (metadata.sourceApp != null && !template.contains(FileNamePlaceholder.APP_SOURCE.tag)) {
-            "${metadata.sourceApp}_$baseName"
+        var finalName = if (metadata.sourceApp != null && !template.contains(FileNamePlaceholder.APP_SOURCE.tag)) {
+            "${sanitizeForFileName(metadata.sourceApp)}_$baseName"
         } else {
             baseName
+        }
+
+        // Bug fix: the real phone number used to only end up in the filename when the user's
+        // template happened to contain {phone_number}. Templates that omit it (including the
+        // app's own default, "{contact_name}_{date}_{direction}") had no way of getting the
+        // number back afterwards, so the player and recordings list permanently showed
+        // "Unknown" for the number — and, since the contact-photo/name lookups both key off
+        // that number, the contact's photo (and sometimes even their name) silently disappeared
+        // too. A short hidden suffix carrying the real number is now always appended (unless the
+        // template already surfaces it), independent of what the visible template looks like, so
+        // it can always be recovered when the recordings list is parsed back — without changing
+        // how the filename looks to the user. See HomeViewModel.extractHiddenPhoneSuffix().
+        if (phoneStr.isNotEmpty() && !template.contains(FileNamePlaceholder.PHONE_NUMBER.tag)) {
+            finalName = "$finalName$HIDDEN_NUMBER_MARKER${sanitizeForFileName(phoneStr)}"
         }
 
         AppLogger.v(TAG, "Formatted base filename: '$finalName' with template '$template'")
         return "$finalName${codec.containerExtension}"
     }
 
+    /**
+     * Marker prefixing the hidden phone-number suffix appended to filenames whose visible
+     * template doesn't already include {phone_number}. Kept short and unlikely to ever occur
+     * naturally in a contact name or user-authored template. Must match
+     * `HomeViewModel.HIDDEN_NUMBER_MARKER` exactly, since that's what parses it back out.
+     */
+    const val HIDDEN_NUMBER_MARKER = "~#~"
+
+    /**
+     * Strips characters that are illegal (or simply unsafe/confusing) in a filename on Android's
+     * various storage backends (SAF documents providers, private app storage, FAT/exFAT SD cards)
+     * from a single dynamic value — e.g. a contact name or app name — before it's substituted into
+     * the file name template.
+     *
+     * Bug fix: values like contact names were previously substituted into the template completely
+     * unsanitized. A contact name containing "/" (e.g. "Mom / Home"), or any of : * ? " < > |,
+     * would either silently break the SAF file creation, get mangled by the storage provider into
+     * something that no longer matches what the template parser expects when reading the list back,
+     * or (on private storage, where a plain java.io.File is used) be interpreted as a path
+     * separator and write the recording into the wrong place entirely — all of which surfaced to
+     * the user as "the file name template isn't working".
+     */
+    private fun sanitizeForFileName(value: String): String =
+        value.replace(Regex("""[/\\:*?"<>|\x00-\x1F]"""), "_").trim()
+
+
+
+    /**
+     * Looks up the display name for [phoneNumber], used to embed a contact name into the
+     * recording's filename via {contact_name}.
+     *
+     * Bug fix: this previously queried PhoneLookup with the raw, unnormalized phone number and
+     * trusted whatever contact it returned without checking that the match's own number
+     * actually corresponds to the number being looked up. PhoneLookup's matching is loose, so
+     * that could — and did — end up embedding a *different* contact's name into the recording,
+     * i.e. the "misplaced contact name" bug. This mirrors the same normalize-then-verify
+     * approach used for reading recordings back in HomeViewModel.resolveContactName().
+     */
     private fun getContactName(context: Context, phoneNumber: String): String? {
         if (!PermissionChecks.hasContactsPermission(context)) return null
 
-        val lookupUri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(phoneNumber))
-        val projection = arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME)
+        val normalized = com.coolappstore.evercallrecorder.by.svhp.utils.PhoneNumberManager.normalisePhoneNumber(phoneNumber)
+        if (normalized.isBlank()) return null
+
+        val lookupUri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(normalized))
+        val projection = arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME, ContactsContract.PhoneLookup.NUMBER)
 
         return context.contentResolver.query(lookupUri, projection, null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val nameIndex = cursor.getColumnIndex(ContactsContract.PhoneLookup.DISPLAY_NAME)
-                if (nameIndex != -1) {
-                    cursor.getString(nameIndex)
-                } else null
-            } else null
+            if (!cursor.moveToFirst()) return@use null
+
+            // Only trust the match if the returned contact's own number actually shares the
+            // normalized digits with the number we looked up.
+            val matchedNumber = runCatching { cursor.getString(cursor.getColumnIndexOrThrow(ContactsContract.PhoneLookup.NUMBER)) }.getOrNull()
+            val matchedDigits = matchedNumber?.filter { it.isDigit() }.orEmpty()
+            val queryDigits   = normalized.filter { it.isDigit() }
+            val isPlausibleMatch = matchedDigits.isNotEmpty() && queryDigits.isNotEmpty() &&
+                (matchedDigits.endsWith(queryDigits.takeLast(7)) || queryDigits.endsWith(matchedDigits.takeLast(7)))
+            if (!isPlausibleMatch) return@use null
+
+            val nameIndex = cursor.getColumnIndex(ContactsContract.PhoneLookup.DISPLAY_NAME)
+            if (nameIndex != -1) cursor.getString(nameIndex) else null
         }
     }
 }

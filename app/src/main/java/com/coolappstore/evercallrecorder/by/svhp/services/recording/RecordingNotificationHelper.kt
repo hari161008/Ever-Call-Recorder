@@ -16,6 +16,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -26,15 +27,23 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.coolappstore.evercallrecorder.by.svhp.R
 import com.coolappstore.evercallrecorder.by.svhp.data.AppPreferences
+import com.coolappstore.evercallrecorder.by.svhp.data.recordings.RecordingMetadata
+import kotlin.random.Random
 
 class RecordingNotificationHelper(private val context: Context) {
 
     companion object {
         const val CHANNEL_ID_SERVICE = "recording_channel_service"
         const val CHANNEL_ID_ERROR = "recording_channel_error"
+        const val CHANNEL_ID_POST_CALL = "recording_channel_post_call"
+        const val CHANNEL_ID_SILENT_PLACEHOLDER = "recording_channel_silent_placeholder"
 
         const val SERVICE_NOTIFICATION_ID = 1
         const val ERROR_NOTIFICATION_ID = 2
+
+        const val ACTION_DELETE_RECORDING = "com.coolappstore.evercallrecorder.by.svhp.action.DELETE_RECORDING"
+        const val EXTRA_RECORDING_URI = "com.coolappstore.evercallrecorder.by.svhp.EXTRA_RECORDING_URI"
+        const val EXTRA_NOTIFICATION_ID = "com.coolappstore.evercallrecorder.by.svhp.EXTRA_NOTIFICATION_ID"
     }
 
     /**
@@ -43,13 +52,21 @@ class RecordingNotificationHelper(private val context: Context) {
 
     fun createNotificationChannels() {
         val manager = context.getSystemService(NotificationManager::class.java)
+        val notificationsEnabled = AppPreferences(context).isRecordingNotificationsEnabled()
 
         val groupId = "recording_channel_group"
         val group = NotificationChannelGroup(groupId, "Recording Channel")
         manager.createNotificationChannelGroup(group)
 
+        // Recreate the channels so importance changes take effect immediately when the
+        // "Enable recording notifications" toggle is flipped (channel importance can't be
+        // changed in-place once created).
+        manager.deleteNotificationChannel(CHANNEL_ID_SERVICE)
+        manager.deleteNotificationChannel(CHANNEL_ID_ERROR)
+
+        val serviceImportance = if (notificationsEnabled) NotificationManager.IMPORTANCE_HIGH else NotificationManager.IMPORTANCE_MIN
         val serviceChannel = NotificationChannel(
-            CHANNEL_ID_SERVICE, "Foreground Recording Service", NotificationManager.IMPORTANCE_HIGH
+            CHANNEL_ID_SERVICE, "Foreground Recording Service", serviceImportance
         ).apply {
             this.group = groupId
             // Alert channel should be visible but we handle vibration manually
@@ -57,19 +74,65 @@ class RecordingNotificationHelper(private val context: Context) {
             enableLights(false)
             enableVibration(false)
             setShowBadge(false)
-            lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
+            lockscreenVisibility = if (notificationsEnabled) NotificationCompat.VISIBILITY_PUBLIC else NotificationCompat.VISIBILITY_SECRET
         }
         manager.createNotificationChannel(serviceChannel)
 
+        val errorImportance = if (notificationsEnabled) NotificationManager.IMPORTANCE_HIGH else NotificationManager.IMPORTANCE_MIN
         val errorChannel = NotificationChannel(
-            CHANNEL_ID_ERROR, "Recording Errors", NotificationManager.IMPORTANCE_HIGH
+            CHANNEL_ID_ERROR, "Recording Errors", errorImportance
         ).apply {
             this.group = groupId
             enableVibration(false) // We handle vibration manually
-            setShowBadge(true)
-            lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
+            setShowBadge(notificationsEnabled)
+            lockscreenVisibility = if (notificationsEnabled) NotificationCompat.VISIBILITY_PRIVATE else NotificationCompat.VISIBILITY_SECRET
         }
         manager.createNotificationChannel(errorChannel)
+
+        manager.deleteNotificationChannel(CHANNEL_ID_POST_CALL)
+        val postCallImportance = if (notificationsEnabled) NotificationManager.IMPORTANCE_DEFAULT else NotificationManager.IMPORTANCE_MIN
+        val postCallChannel = NotificationChannel(
+            CHANNEL_ID_POST_CALL, "Recording Saved", postCallImportance
+        ).apply {
+            this.group = groupId
+            enableVibration(false)
+            setShowBadge(false)
+            lockscreenVisibility = if (notificationsEnabled) NotificationCompat.VISIBILITY_PRIVATE else NotificationCompat.VISIBILITY_SECRET
+        }
+        manager.createNotificationChannel(postCallChannel)
+
+        // Always IMPORTANCE_MIN (never heads-up, no sound, no status bar icon), regardless of the
+        // "Enable recording notifications" preference — this channel exists purely so the service
+        // can call startForeground() (satisfying the OS's few-seconds requirement) at moments we
+        // don't actually want anything visible to the user yet, e.g. an incoming call that's
+        // still ringing/unanswered, so it never pops up on top of / races with the answer/decline UI.
+        manager.deleteNotificationChannel(CHANNEL_ID_SILENT_PLACEHOLDER)
+        val silentPlaceholderChannel = NotificationChannel(
+            CHANNEL_ID_SILENT_PLACEHOLDER, "Preparing Recording (hidden)", NotificationManager.IMPORTANCE_MIN
+        ).apply {
+            this.group = groupId
+            setSound(null, null)
+            enableLights(false)
+            enableVibration(false)
+            setShowBadge(false)
+            lockscreenVisibility = NotificationCompat.VISIBILITY_SECRET
+        }
+        manager.createNotificationChannel(silentPlaceholderChannel)
+    }
+
+    /**
+     * A minimal, silent, IMPORTANCE_MIN notification used only to satisfy [android.app.Service.startForeground]'s
+     * OS requirement without actually showing anything meaningful to the user. See [CHANNEL_ID_SILENT_PLACEHOLDER].
+     */
+    fun getSilentPlaceholderNotification(): Notification {
+        return NotificationCompat.Builder(context, CHANNEL_ID_SILENT_PLACEHOLDER)
+            .setSmallIcon(R.drawable.ic_mic)
+            .setContentTitle("")
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setSilent(true)
+            .setOngoing(true)
+            .setShowWhen(false)
+            .build()
     }
 
     fun getNotification(state: RecordingServiceState): Notification {
@@ -125,6 +188,8 @@ class RecordingNotificationHelper(private val context: Context) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val notificationsEnabled = AppPreferences(context).isRecordingNotificationsEnabled()
+
         val builder = NotificationCompat.Builder(context, CHANNEL_ID_SERVICE)
             .setSmallIcon(R.drawable.ic_mic)
             .setLargeIcon(BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher))
@@ -133,11 +198,12 @@ class RecordingNotificationHelper(private val context: Context) {
             .setSubText(subText)
             .setOngoing(true) // Almost useless starting Android 14+ :)
             .setDeleteIntent(deletePendingIntent) // Android 14+ workaround :)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC) // Nothing sensible here, and we want to show it on lockscreen.
+            .setVisibility(if (notificationsEnabled) NotificationCompat.VISIBILITY_PUBLIC else NotificationCompat.VISIBILITY_SECRET)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setAutoCancel(false)
             .setOnlyAlertOnce(true)
-            .setSilent(state is RecordingServiceState.Active || state is RecordingServiceState.Starting) // Don't do a screen-incursion if we are already recording.
+            .setSilent(!notificationsEnabled || state is RecordingServiceState.Active || state is RecordingServiceState.Starting) // Don't do a screen-incursion if we are already recording.
+            .setPriority(if (notificationsEnabled) NotificationCompat.PRIORITY_DEFAULT else NotificationCompat.PRIORITY_MIN)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
 
         if (actionText != null && actionIntentAction != null && actionIcon != null) {
@@ -211,6 +277,7 @@ class RecordingNotificationHelper(private val context: Context) {
      * @param message Human-readable error description to show in the notification body.
      */
     fun showErrorNotification(message: String) {
+        if (!AppPreferences(context).isRecordingNotificationsEnabled()) return
         val notification = NotificationCompat.Builder(context, CHANNEL_ID_ERROR)
             .setSmallIcon(R.drawable.ic_mic)
             .setContentTitle(context.getString(R.string.recording_error_title))
@@ -221,6 +288,73 @@ class RecordingNotificationHelper(private val context: Context) {
             .build()
         context.getSystemService(NotificationManager::class.java).notify(ERROR_NOTIFICATION_ID, notification)
         vibrate(VibrationEffect.createWaveform(longArrayOf(0, 100, 800), intArrayOf(0, 46, 184), -1))
+    }
+
+    /**
+     * Posts a notification after a recording finishes, offering Open/Share/Delete quick actions
+     * on the saved file. Gated by [AppPreferences.isPostRecordingFileActionsNotificationEnabled].
+     *
+     * @param recordingUri The content:// URI of the finished recording (SAF or private-storage FileProvider URI).
+     * @param metadata The metadata for the call that was just recorded, used for the notification text.
+     */
+    fun showPostCallNotification(recordingUri: Uri, metadata: RecordingMetadata?) {
+        if (!AppPreferences(context).isPostRecordingFileActionsNotificationEnabled()) return
+
+        val mimeType = context.contentResolver.getType(recordingUri) ?: "audio/*"
+        val notificationId = Random.nextInt(1000, Int.MAX_VALUE)
+
+        val directionLabel = metadata?.direction?.labelResId?.let { context.getString(it) } ?: ""
+        val numberLabel = metadata?.getBestNumber()?.takeIf { it.isNotBlank() } ?: metadata?.sourceApp
+        val contentText = context.getString(
+            R.string.post_recording_notification_text,
+            listOfNotNull(numberLabel, directionLabel.ifBlank { null }).joinToString(" · ")
+        )
+
+        val openIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(recordingUri, mimeType)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val openPendingIntent = PendingIntent.getActivity(
+            context, notificationId, openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_STREAM, recordingUri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val chooserIntent = Intent.createChooser(shareIntent, context.getString(R.string.general_share)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val sharePendingIntent = PendingIntent.getActivity(
+            context, notificationId + 1, chooserIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val deleteIntent = Intent(context, PostRecordingActionReceiver::class.java).apply {
+            action = ACTION_DELETE_RECORDING
+            putExtra(EXTRA_RECORDING_URI, recordingUri)
+            putExtra(EXTRA_NOTIFICATION_ID, notificationId)
+        }
+        val deletePendingIntent = PendingIntent.getBroadcast(
+            context, notificationId + 2, deleteIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID_POST_CALL)
+            .setSmallIcon(R.drawable.ic_mic)
+            .setContentTitle(context.getString(R.string.post_recording_notification_title))
+            .setContentText(contentText)
+            .setAutoCancel(true)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setContentIntent(openPendingIntent)
+            .addAction(0, context.getString(R.string.general_open), openPendingIntent)
+            .addAction(0, context.getString(R.string.general_share), sharePendingIntent)
+            .addAction(0, context.getString(R.string.general_delete), deletePendingIntent)
+            .build()
+
+        context.getSystemService(NotificationManager::class.java).notify(notificationId, notification)
     }
 
     /**

@@ -111,10 +111,24 @@ class CallSessionManager private constructor(context: Context) {
             }
 
         /**
-         * Flag to track whether we've already sent a recording service intent for the current session.
-         * This helps prevent duplicate intents in edge dual-call cases.
+         * Flag to track whether we've already sent an initial recording service intent (START or STANDBY)
+         * for the current session. This helps prevent duplicate intents in edge dual-call cases.
          */
         var wasRecordingServiceStartIntentSend: Boolean = false
+
+        /**
+         * True once an ACTION_START_RECORDING intent has actually been sent for this session.
+         * Unlike [wasRecordingServiceStartIntentSend], this stays false while we are holding a call
+         * in standby (e.g. waiting for the call to be answered, see [answeredViaDialer]).
+         */
+        var isRecordingStarted: Boolean = false
+
+        /**
+         * True once the dialer app has reported that the call reached its "answered/connected" state
+         * (outgoing: call timer started; incoming: accepted through this app's dialer). Used to gate
+         * recording start when the "Record Only When Call Answered" preference is enabled.
+         */
+        var answeredViaDialer: Boolean = false
 
         /**
          * Indicates whether we are currently in an active call session (i.e., we've seen a non-IDLE state and haven't reset yet).
@@ -130,6 +144,8 @@ class CallSessionManager private constructor(context: Context) {
         fun clear() {
             currentMetadata = null
             wasRecordingServiceStartIntentSend = false
+            isRecordingStarted = false
+            answeredViaDialer = false
             temporaryCache.clear()
         }
     }
@@ -180,6 +196,15 @@ class CallSessionManager private constructor(context: Context) {
      */
     @Synchronized
     fun handlePhoneState(stateString: String, phoneNumber: String?) {
+        // Universal master switch: if the user hasn't turned call recording on, do nothing at
+        // all — no session tracking, no metadata parsing, no service intents.
+        if (!preferences.isCallRecordingEnabled()) return
+
+        // When the user has opted into the InCallService detection method, that path (see
+        // handleInCallServiceState) owns the session entirely — ignore phone-state broadcasts
+        // so we never process the same call twice through two different pipelines.
+        if (preferences.getCallDetectionMode() == AppPreferences.CallDetectionMode.IN_CALL_SERVICE) return
+
         val receivedCallState = when (stateString) {
             TelephonyManager.EXTRA_STATE_RINGING  -> TelephonyManager.CALL_STATE_RINGING
             TelephonyManager.EXTRA_STATE_OFFHOOK  -> TelephonyManager.CALL_STATE_OFFHOOK
@@ -242,7 +267,7 @@ class CallSessionManager private constructor(context: Context) {
             val ringMetadata = session.currentMetadata
             if (ringMetadata != null) {
                 AppLogger.d(TAG, "Evaluating service start at RINGING state.")
-                withContext(Dispatchers.Main) { evaluateAndStartService() }
+                withContext(Dispatchers.Main) { evaluateAndStartService(stillRingingUnanswered = true) }
             }
         }
 
@@ -267,22 +292,146 @@ class CallSessionManager private constructor(context: Context) {
     /**
      * Evaluates user preferences and contact filtering to decide whether to start recording immediately or go to standby mode,
      * then sends the appropriate command to the recording service.
+     *
+     * When the "Record Only When Call Answered" preference is enabled, a call that would otherwise auto-record is instead
+     * held in standby until [notifyCallAnsweredInDialer] is called (outgoing: the dialer's call timer started;
+     * incoming: the call was accepted through this app's dialer).
      */
-    private fun evaluateAndStartService() {
-        if (session.wasRecordingServiceStartIntentSend) {
-            AppLogger.d(TAG, "Current call session has already sent a intent that started RecordingForegroundService. Skipping duplicate intent.")
+    private fun evaluateAndStartService(stillRingingUnanswered: Boolean = false) {
+        if (session.isRecordingStarted) {
+            AppLogger.d(TAG, "Current call session is already recording. Skipping duplicate intent.")
             return
         }
+
+        // If the user has never gone through the recorder's onboarding/disclaimer (e.g. a fresh
+        // install where call recording hasn't been set up at all), or has every recording source
+        // disabled, don't start the foreground service at all — not even in standby. Starting it
+        // in that state has nothing to actually do and was the source of spurious "Error
+        // recording" notifications appearing on calls the user never asked to be recorded.
+        val recordingConfigured = preferences.isCallRecordingEnabled() && preferences.isDisclaimerAccepted() &&
+            (preferences.isAutoRecordIncomingEnabled() || preferences.isAutoRecordOutgoingEnabled() || preferences.isAnyAppCallRecordingEnabled())
+        if (!recordingConfigured) {
+            AppLogger.d(TAG, "Call recording has not been set up / is fully disabled. Not starting the recording service for this call.")
+            return
+        }
+
         val sessionMetadata = session.currentMetadata ?: throw IllegalStateException("Metadata should have been determined by now. There is a logic error.")
 
-        if (shouldAutoRecord(sessionMetadata)) {
+        val wantsAutoRecord = shouldAutoRecord(sessionMetadata)
+        val waitingForDialerAnswer = wantsAutoRecord && preferences.isRecordOnAnswerEnabled() && !session.answeredViaDialer
+
+        // The standby notification is purely informational (nothing is being recorded yet), so for
+        // an incoming call that's still ringing/unanswered we start the service (to keep any
+        // Shizuku pre-warming working) but suppress its visible notification. Otherwise the
+        // "call recording" notification pops up on top of / racing with the incoming-call
+        // answer/decline UI while the screen is on. Once the call is actually answered, a fresh
+        // command (standby or start) is sent without this suppression and the notification shows normally.
+        val suppressStandbyNotification = stillRingingUnanswered && sessionMetadata.direction == RecordingDirection.INCOMING
+
+        if (waitingForDialerAnswer) {
+            if (!session.wasRecordingServiceStartIntentSend) {
+                AppLogger.i(TAG, "\"Record Only When Call Answered\" is enabled. Holding ${sessionMetadata.direction} call in standby until answered via the dialer.")
+                sendServiceCommand(RecordingForegroundService.ACTION_STANDBY, sessionMetadata, suppressNotification = suppressStandbyNotification)
+                session.wasRecordingServiceStartIntentSend = true
+            }
+            return
+        }
+
+        if (session.wasRecordingServiceStartIntentSend && !wantsAutoRecord) {
+            // We already sent standby earlier, and preferences still say not to auto-record. Nothing further to do.
+            return
+        }
+
+        if (wantsAutoRecord) {
             AppLogger.i(TAG, "Sending start INTENT for ${sessionMetadata.direction} call to RecordingForegroundService.")
-            sendServiceCommand(RecordingForegroundService.ACTION_START_RECORDING, sessionMetadata)
+            sendServiceCommand(RecordingForegroundService.ACTION_START_RECORDING, sessionMetadata, suppressNotification = suppressStandbyNotification)
+            session.isRecordingStarted = true
         } else {
             AppLogger.i(TAG, "Sending standby INTENT for ${sessionMetadata.direction} call to RecordingForegroundService.")
-            sendServiceCommand(RecordingForegroundService.ACTION_STANDBY, sessionMetadata)
+            sendServiceCommand(RecordingForegroundService.ACTION_STANDBY, sessionMetadata, suppressNotification = suppressStandbyNotification)
         }
         session.wasRecordingServiceStartIntentSend = true
+    }
+
+    /**
+     * Called by the dialer app when a call reaches its "answered/connected" state:
+     * - Outgoing call: the call timer on the call screen has started.
+     * - Incoming call: the call was accepted through this app's dialer.
+     *
+     * If a call session is active and is being held in standby because "Record Only When Call Answered"
+     * is enabled, this re-evaluates and starts recording now.
+     */
+    @Synchronized
+    fun notifyCallAnsweredInDialer() {
+        if (!session.isSessionActive) {
+            AppLogger.d(TAG, "notifyCallAnsweredInDialer() called but no active call session. Ignoring.")
+            return
+        }
+        session.answeredViaDialer = true
+        evaluateAndStartService()
+    }
+
+    /**
+     * Handles a call state event received from [AppInCallService] — the Telecom-API-based detection
+     * path. Only takes effect when [AppPreferences.getCallDetectionMode] is
+     * [AppPreferences.CallDetectionMode.IN_CALL_SERVICE].
+     *
+     * Unlike [handlePhoneState], the Telecom API already gives us the phone number and direction
+     * immediately and reliably here, so there is no "Verification Window" delay needed.
+     *
+     * @param telecomState One of [android.telecom.Call.STATE_RINGING], [android.telecom.Call.STATE_DIALING],
+     *   [android.telecom.Call.STATE_CONNECTING], [android.telecom.Call.STATE_ACTIVE],
+     *   [android.telecom.Call.STATE_DISCONNECTED] or [android.telecom.Call.STATE_DISCONNECTING].
+     * @param phoneNumber The raw phone number from the call's handle, or null/blank if unavailable (anonymous).
+     */
+    @Synchronized
+    fun handleInCallServiceState(telecomState: Int, phoneNumber: String?) {
+        if (!preferences.isCallRecordingEnabled()) return
+        if (preferences.getCallDetectionMode() != AppPreferences.CallDetectionMode.IN_CALL_SERVICE) return
+
+        AppLogger.i(TAG, "Received InCallService state: $telecomState | Number: $phoneNumber")
+
+        when (telecomState) {
+            android.telecom.Call.STATE_RINGING, android.telecom.Call.STATE_DIALING, android.telecom.Call.STATE_CONNECTING -> {
+                sessionJob?.cancel()
+                sessionJob = managerScope.launch {
+                    processInCallServiceStart(telecomState, phoneNumber)
+                }
+            }
+            android.telecom.Call.STATE_ACTIVE -> {
+                if (session.isSessionActive) {
+                    session.answeredViaDialer = true
+                    evaluateAndStartService()
+                }
+            }
+            android.telecom.Call.STATE_DISCONNECTED, android.telecom.Call.STATE_DISCONNECTING -> {
+                sessionJob?.cancel()
+                if (session.isSessionActive) {
+                    AppLogger.d(TAG, "Call ended (InCallService). Sending stop INTENT to RecordingForegroundService.")
+                    sendServiceCommand(RecordingForegroundService.ACTION_STOP_RECORDING)
+                    session.clear()
+                }
+            }
+        }
+    }
+
+    /**
+     * Suspend counterpart of [handleInCallServiceState] for the RINGING/DIALING/CONNECTING states,
+     * since [RecordingMetadata.enrichMetadata] must be called from a coroutine.
+     */
+    private suspend fun processInCallServiceStart(telecomState: Int, phoneNumber: String?) {
+        if (!session.isSessionActive) {
+            val direction = if (telecomState == android.telecom.Call.STATE_RINGING) RecordingDirection.INCOMING else RecordingDirection.OUTGOING
+            val rawNumber = PhoneNumberManager.sanitizeOemNumber(phoneNumber)
+            val enrichedMetadata = RecordingMetadata.enrichMetadata(appContext, RecordingMetadata(rawNumber, direction))
+            withContext(Dispatchers.Main) {
+                session.currentMetadata = enrichedMetadata
+            }
+        }
+        AppLogger.d(TAG, "Evaluating service start at $telecomState state (InCallService).")
+        withContext(Dispatchers.Main) {
+            evaluateAndStartService(stillRingingUnanswered = telecomState == android.telecom.Call.STATE_RINGING)
+        }
     }
 
     @Synchronized
@@ -311,11 +460,14 @@ class CallSessionManager private constructor(context: Context) {
     /**
      * Builds and fires an Intent to the [RecordingForegroundService].
      */
-    private fun sendServiceCommand(action: String, metadata: RecordingMetadata? = null) {
+    private fun sendServiceCommand(action: String, metadata: RecordingMetadata? = null, suppressNotification: Boolean = false) {
         val intent = Intent(appContext, RecordingForegroundService::class.java).apply {
             this.action = action
             if (metadata != null) {
                 putExtra(RecordingMetadata.EXTRA_METADATA, metadata)
+            }
+            if (suppressNotification) {
+                putExtra(RecordingForegroundService.EXTRA_SUPPRESS_NOTIFICATION, true)
             }
         }
         if (action == RecordingForegroundService.ACTION_STOP_RECORDING) {

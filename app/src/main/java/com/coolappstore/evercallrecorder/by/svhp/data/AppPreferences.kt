@@ -10,12 +10,13 @@ package com.coolappstore.evercallrecorder.by.svhp.data
 
 import android.content.Context
 import android.net.Uri
+import androidx.compose.ui.text.font.FontFamily
 import androidx.core.content.edit
 import androidx.core.net.toUri
 import com.coolappstore.evercallrecorder.by.svhp.integrations.scrcpy.ScrcpyAudioCodec
 import com.coolappstore.evercallrecorder.by.svhp.integrations.scrcpy.ScrcpyAudioSource
 
-class AppPreferences(context: Context) {
+class AppPreferences(private val context: Context) {
 
     companion object {
         private const val PREFS_NAME = "evercallrecorder_prefs"
@@ -28,10 +29,14 @@ class AppPreferences(context: Context) {
         const val DISCLAIMER_ACCEPTED = false
         val RECORDING_FOLDER_URI: String? = null
         val STORAGE_MODE: String? = null
+        // Universal master switch: recording (and everything that monitors calls to make it
+        // possible — phone state listening, the app-call notification listener, the recording
+        // foreground service) is entirely off until the user explicitly turns this on.
+        const val CALL_RECORDING_ENABLED = false
         const val VIBRATION_ENABLED = true
         const val AUTO_RECORD_INCOMING = true
         const val AUTO_RECORD_OUTGOING = true
-        const val RECORD_ON_ANSWER = false
+        const val RECORD_ON_ANSWER = true
         const val IGNORE_ANONYMOUS_INCOMING = false
         const val IGNORE_CROSS_COUNTRY_INCOMING = false
         const val IGNORE_CROSS_COUNTRY_OUTGOING = false
@@ -45,10 +50,14 @@ class AppPreferences(context: Context) {
         val AUDIO_SOURCE = ScrcpyAudioSource.VOICE_CALL.cliKey
         val AUDIO_CODEC = ScrcpyAudioCodec.OPUS.cliKey
         val AUDIO_BITRATE = ScrcpyAudioCodec.OPUS.defaultBitRate
-        const val FILE_NAME_TEMPLATE = "{date}_{direction}_{phone_number}"
+        // Default: contact name first (falls back to blank when unknown), then date, then
+        // call direction — replaces the old phone-number-first default so recordings list/sort
+        // by who they're with at a glance instead of a raw number.
+        const val FILE_NAME_TEMPLATE = "{contact_name}_{date}_{direction}"
         val THEME_MODE = ThemeMode.SYSTEM
         const val DYNAMIC_COLOR = true
         const val SHOW_TOASTS = true
+        const val RECORDING_NOTIFICATIONS_ENABLED = true
         const val SHIZUKU_AUTO_MANAGE = false
         const val SHIZUKU_START_ON_RECORD = false
         const val SHIZUKU_KEEP_ALIVE = false
@@ -72,11 +81,16 @@ class AppPreferences(context: Context) {
         // Record calls from apps defaults — both OFF (unticked) until the user opts in.
         const val RECORD_WHATSAPP_CALLS = false
         const val RECORD_TELEGRAM_CALLS = false
+        // Call detection defaults to the original, proven phone-state broadcast method.
+        val CALL_DETECTION_MODE = CallDetectionMode.PHONE_STATE
+        // Post-call file-actions notification (Open/Share/Delete) — on by default, purely additive.
+        const val POST_RECORDING_FILE_ACTIONS_NOTIFICATION = true
     }
 
     enum class Key(val id: String) {
         DISCLAIMER_ACCEPTED("disclaimer_accepted"),
         RECORDING_FOLDER_URI("recording_folder_uri"),
+        CALL_RECORDING_ENABLED("call_recording_enabled"),
         STORAGE_MODE("storage_mode"),
         VIBRATION_ENABLED("vibration_enabled"),
         AUTO_RECORD_INCOMING("auto_record_incoming"),
@@ -99,6 +113,7 @@ class AppPreferences(context: Context) {
         THEME_MODE("theme_mode"),
         DYNAMIC_COLOR("dynamic_color"),
         SHOW_TOASTS("show_toasts"),
+        RECORDING_NOTIFICATIONS_ENABLED("recording_notifications_enabled"),
         SHIZUKU_AUTO_MANAGE("shizuku_auto_manage"),
         SHIZUKU_START_ON_RECORD("shizuku_start_on_record"),
         SHIZUKU_KEEP_ALIVE("shizuku_keep_alive"),
@@ -117,7 +132,9 @@ class AppPreferences(context: Context) {
         APP_LOCK_SECRET_HASH("app_lock_secret_hash"),
         APP_LOCK_SALT("app_lock_salt"),
         RECORD_WHATSAPP_CALLS("record_whatsapp_calls"),
-        RECORD_TELEGRAM_CALLS("record_telegram_calls");
+        RECORD_TELEGRAM_CALLS("record_telegram_calls"),
+        CALL_DETECTION_MODE("call_detection_mode"),
+        POST_RECORDING_FILE_ACTIONS_NOTIFICATION("post_recording_file_actions_notification");
     }
 
     enum class IgnoreContactsMode(val key: String) {
@@ -152,6 +169,28 @@ class AppPreferences(context: Context) {
     }
 
     /**
+     * How incoming/outgoing calls are detected.
+     *
+     * - [PHONE_STATE]     - the original method: a manifest [android.content.BroadcastReceiver] listening
+     *   for the system's PHONE_STATE broadcast. Works everywhere, but on some OEMs this broadcast can
+     *   arrive late or be throttled, and it never carries the number for anonymous/private callers.
+     * - [IN_CALL_SERVICE] - an additional detection method using Android's Telecom [android.telecom.InCallService]
+     *   API, which observes calls directly instead of waiting on a broadcast, and can also pick up
+     *   self-managed (VoIP, e.g. WhatsApp/Telegram) calls without the notification-listener workaround.
+     *   Requires the MANAGE_ONGOING_CALLS AppOp, granted through Shizuku from Settings.
+     *
+     * Default is [PHONE_STATE] so existing installs keep behaving exactly as before unless the user
+     * opts in to the new method.
+     */
+    enum class CallDetectionMode(val key: String) {
+        PHONE_STATE("phone_state"), IN_CALL_SERVICE("in_call_service");
+        companion object {
+            fun fromKey(key: String?): CallDetectionMode =
+                entries.firstOrNull { it.key == key } ?: PHONE_STATE
+        }
+    }
+
+    /**
      * How the App Lock screen verifies it is really the owner opening the app.
      *
      * - [NONE]      - App Lock is disabled, the app opens straight to the home screen.
@@ -179,6 +218,17 @@ class AppPreferences(context: Context) {
 
     fun isDisclaimerAccepted() = getBoolean(Key.DISCLAIMER_ACCEPTED, DefaultsValue.DISCLAIMER_ACCEPTED)
     fun setDisclaimerAccepted(accepted: Boolean) = setBoolean(Key.DISCLAIMER_ACCEPTED, accepted)
+    /**
+     * The universal master switch for call recording. Off by default. While off, nothing in
+     * this module should monitor calls, listen for phone state, or run any background service —
+     * see [isAnyAppCallRecordingEnabled] callers and the call-monitoring entry points, which all
+     * check this first.
+     */
+    fun isCallRecordingEnabled() = getBoolean(Key.CALL_RECORDING_ENABLED, DefaultsValue.CALL_RECORDING_ENABLED)
+    fun setCallRecordingEnabled(enabled: Boolean) {
+        setBoolean(Key.CALL_RECORDING_ENABLED, enabled)
+        com.coolappstore.evercallrecorder.by.svhp.services.call.CallRecordingComponentGuard.sync(context)
+    }
     fun getRecordingFolderUri(): Uri? = getString(Key.RECORDING_FOLDER_URI, DefaultsValue.RECORDING_FOLDER_URI)?.toUri()
     fun setRecordingFolderUri(uri: Uri?) = setString(Key.RECORDING_FOLDER_URI, uri?.toString())
     /**
@@ -239,6 +289,8 @@ class AppPreferences(context: Context) {
     fun setDynamicColorEnabled(enabled: Boolean) = setBoolean(Key.DYNAMIC_COLOR, enabled)
     fun isShowToastsEnabled() = getBoolean(Key.SHOW_TOASTS, DefaultsValue.SHOW_TOASTS)
     fun setShowToastsEnabled(enabled: Boolean) = setBoolean(Key.SHOW_TOASTS, enabled)
+    fun isRecordingNotificationsEnabled() = getBoolean(Key.RECORDING_NOTIFICATIONS_ENABLED, DefaultsValue.RECORDING_NOTIFICATIONS_ENABLED)
+    fun setRecordingNotificationsEnabled(enabled: Boolean) = setBoolean(Key.RECORDING_NOTIFICATIONS_ENABLED, enabled)
     fun isShizukuAutoManageEnabled() = getBoolean(Key.SHIZUKU_AUTO_MANAGE, DefaultsValue.SHIZUKU_AUTO_MANAGE)
     fun setShizukuAutoManageEnabled(enabled: Boolean) = setBoolean(Key.SHIZUKU_AUTO_MANAGE, enabled)
     fun isShizukuStartOnRecordEnabled() = getBoolean(Key.SHIZUKU_START_ON_RECORD, DefaultsValue.SHIZUKU_START_ON_RECORD)
@@ -325,15 +377,44 @@ class AppPreferences(context: Context) {
      * the same way normal phone calls are. Off (unticked) by default.
      */
     fun isRecordWhatsAppCallsEnabled() = getBoolean(Key.RECORD_WHATSAPP_CALLS, DefaultsValue.RECORD_WHATSAPP_CALLS)
-    fun setRecordWhatsAppCallsEnabled(enabled: Boolean) = setBoolean(Key.RECORD_WHATSAPP_CALLS, enabled)
+    fun setRecordWhatsAppCallsEnabled(enabled: Boolean) {
+        setBoolean(Key.RECORD_WHATSAPP_CALLS, enabled)
+        com.coolappstore.evercallrecorder.by.svhp.services.call.CallRecordingComponentGuard.sync(context)
+    }
 
     /**
      * Whether calls placed/received through Telegram should be automatically recorded,
      * the same way normal phone calls are. Off (unticked) by default.
      */
     fun isRecordTelegramCallsEnabled() = getBoolean(Key.RECORD_TELEGRAM_CALLS, DefaultsValue.RECORD_TELEGRAM_CALLS)
-    fun setRecordTelegramCallsEnabled(enabled: Boolean) = setBoolean(Key.RECORD_TELEGRAM_CALLS, enabled)
+    fun setRecordTelegramCallsEnabled(enabled: Boolean) {
+        setBoolean(Key.RECORD_TELEGRAM_CALLS, enabled)
+        com.coolappstore.evercallrecorder.by.svhp.services.call.CallRecordingComponentGuard.sync(context)
+    }
 
     /** True if at least one "record calls from apps" target is enabled. */
     fun isAnyAppCallRecordingEnabled() = isRecordWhatsAppCallsEnabled() || isRecordTelegramCallsEnabled()
+
+    // ── Call detection method ───────────────────────────────────────────────
+    fun getCallDetectionMode(): CallDetectionMode =
+        CallDetectionMode.fromKey(getString(Key.CALL_DETECTION_MODE, DefaultsValue.CALL_DETECTION_MODE.key))
+    fun setCallDetectionMode(mode: CallDetectionMode) {
+        setString(Key.CALL_DETECTION_MODE, mode.key)
+        com.coolappstore.evercallrecorder.by.svhp.services.call.CallRecordingComponentGuard.sync(context)
+    }
+
+    // ── Post-call file actions notification (Open/Share/Delete) ────────────
+    fun isPostRecordingFileActionsNotificationEnabled() =
+        getBoolean(Key.POST_RECORDING_FILE_ACTIONS_NOTIFICATION, DefaultsValue.POST_RECORDING_FILE_ACTIONS_NOTIFICATION)
+    fun setPostRecordingFileActionsNotificationEnabled(enabled: Boolean) =
+        setBoolean(Key.POST_RECORDING_FILE_ACTIONS_NOTIFICATION, enabled)
+
+    // ── Custom font ──────────────────────────────────────────────────────────
+    /**
+     * This standalone app has no custom-font picker of its own (that setting lives in Ever
+     * Dialer's Settings → Interface, which doesn't exist here), so this always resolves to the
+     * default system font. Kept as a function so [ui.theme.ShizucallrecorderTheme] can call it
+     * unconditionally either way.
+     */
+    fun getCustomFontFamily(): FontFamily = FontFamily.Default
 }

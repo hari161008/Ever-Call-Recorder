@@ -163,16 +163,20 @@ fun SettingsContent(
         },
         containerColor = MaterialTheme.colorScheme.background
     ) { innerPadding ->
+        val settingsListState = androidx.compose.foundation.lazy.rememberLazyListState()
+        com.coolappstore.evercallrecorder.by.svhp.ui.common.ScrollHapticsEffect(listState = settingsListState)
         LazyColumn(
+            state = settingsListState,
             modifier = Modifier.fillMaxSize().padding(innerPadding),
             contentPadding = PaddingValues(bottom = 32.dp)
         ) {
             item {
                 Column(modifier = Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     Spacer(Modifier.height(8.dp))
-                    // ORDER: Updates → Rate And Review → Appearance → Recording → Audio → Security → Languages → About → Debug
+                    // ORDER: Updates → Rate And Review → Call Recording Switch → Appearance → Recording → Audio → Security → Languages → About → Debug
                     UpdatesSection(preferences, updateTrigger, actions)
                     RateAndReviewSection(onOpenWebView = onOpenWebView)
+                    CallRecordingMasterSwitchSection(preferences, updateTrigger, actions)
                     AppearanceSection(preferences, updateTrigger, actions)
                     RecordingSection(preferences, updateTrigger, actions, onStorageClick, onOpenContactsIncoming, onOpenContactsOutgoing)
                     AutoDeleteSection(preferences, updateTrigger, actions)
@@ -213,8 +217,6 @@ fun SettingsContent(
         )
     }
 }
-
-// ── Updates section ───────────────────────────────────────────────────────────
 
 private sealed class UpdateState {
     object Idle                                                              : UpdateState()
@@ -608,12 +610,32 @@ private fun RateAndReviewSection(
     }
 }
 
+// ── Universal call recording master switch ────────────────────────────────────
+
+@Composable
+private fun CallRecordingMasterSwitchSection(preferences: AppPreferences, updateTrigger: Int, actions: SettingsActions) {
+    val enabled = remember(updateTrigger) { preferences.isCallRecordingEnabled() }
+    SettingsSection(title = "Call Recording", icon = Icons.Outlined.FiberManualRecord) {
+        ToggleListItem(
+            label = "Enable Call Recording",
+            description = if (enabled)
+                "Call recording is active. Turn off to fully stop all call monitoring."
+            else
+                "Off — nothing about your calls is monitored or recorded.",
+            checked = enabled,
+            onCheckedChange = { actions.setCallRecordingEnabled(it) }
+        )
+    }
+}
+
 // ── Appearance section (was Visual) ──────────────────────────────────────────
 
 @Composable
 private fun AppearanceSection(preferences: AppPreferences, updateTrigger: Int, actions: SettingsActions) {
-    val currentThemeMode     = remember(updateTrigger) { preferences.getThemeMode() }
-    val isDynamicColorEnabled= remember(updateTrigger) { preferences.isDynamicColorEnabled() }
+    val currentThemeMode      = remember(updateTrigger) { preferences.getThemeMode() }
+    val isDynamicColorEnabled = remember(updateTrigger) { preferences.isDynamicColorEnabled() }
+    val isRecordingNotificationsEnabled = remember(updateTrigger) { preferences.isRecordingNotificationsEnabled() }
+    val isPostRecordingNotificationEnabled = remember(updateTrigger) { preferences.isPostRecordingFileActionsNotificationEnabled() }
     val isShowToastsEnabled  = remember(updateTrigger) { preferences.isShowToastsEnabled() }
     val isVibrationEnabled   = remember(updateTrigger) { preferences.isVibrationEnabled() }
     val accentArgb           = remember(updateTrigger) { preferences.getAccentColor() }
@@ -646,6 +668,18 @@ private fun AppearanceSection(preferences: AppPreferences, updateTrigger: Int, a
                 Spacer(Modifier.height(8.dp))
             }
         }
+        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+        ToggleListItem(
+            label = stringResource(R.string.settings_recording_notifications),
+            checked = isRecordingNotificationsEnabled,
+            onCheckedChange = { actions.setRecordingNotificationsEnabled(it) }
+        )
+        ToggleListItem(
+            label = stringResource(R.string.settings_post_recording_notification),
+            checked = isPostRecordingNotificationEnabled,
+            onCheckedChange = { actions.setPostRecordingFileActionsNotificationEnabled(it) },
+            description = stringResource(R.string.settings_post_recording_notification_desc)
+        )
         ToggleListItem(label = stringResource(R.string.settings_show_toasts), checked = isShowToastsEnabled, onCheckedChange = { actions.setShowToastsEnabled(it) })
         ToggleListItem(label = stringResource(R.string.settings_vibration_enabled), checked = isVibrationEnabled, onCheckedChange = { actions.setVibrationEnabled(it) })
     }
@@ -689,8 +723,6 @@ private fun ThemeModePillSelector(current: AppPreferences.ThemeMode, onSelect: (
         }
     }
 }
-
-
 
 // ── Inline HSV Color Picker ───────────────────────────────────────────────────
 
@@ -929,10 +961,15 @@ private fun RecordingSection(
     val ignoreCrossCountryIncoming = remember(updateTrigger) { preferences.isIgnoreCrossCountryIncomingEnabled() }
     val ignoreContactsModeIncoming = remember(updateTrigger) { preferences.getIgnoreContactsModeIncoming() }
     val ignoreContactsModeOutgoing = remember(updateTrigger) { preferences.getIgnoreContactsModeOutgoing() }
+    val callDetectionMode = remember(updateTrigger) { preferences.getCallDetectionMode() }
+    var hasManageOngoingCallsPermission by remember(updateTrigger) { mutableStateOf(actions.hasManageOngoingCallsPermission()) }
+    var isGrantingPermission by remember { mutableStateOf(false) }
     val ignoreCrossCountryOutgoing = remember(updateTrigger) { preferences.isIgnoreCrossCountryOutgoingEnabled() }
     val ignoredContactsIncomingCount = remember(updateTrigger) { preferences.getIgnoredContactsIncoming().size }
     val ignoredContactsOutgoingCount = remember(updateTrigger) { preferences.getIgnoredContactsOutgoing().size }
     var showFileNameFormatDialog by remember { mutableStateOf(false) }
+
+    val recordOnAnswer = remember(updateTrigger) { preferences.isRecordOnAnswerEnabled() }
 
     val appLockEnabled = remember(updateTrigger) { preferences.isAppLockEnabled() }
     val appLockMethod  = remember(updateTrigger) { preferences.getAppLockMethod() }
@@ -960,6 +997,23 @@ private fun RecordingSection(
     val storageIcon = if (storageMode == AppPreferences.StorageMode.PRIVATE) Icons.Outlined.Lock else Icons.Outlined.Folder
 
     SettingsSection(title = stringResource(R.string.settings_section_recording), icon = Icons.Outlined.FiberManualRecord) {
+        ListItem(
+            leadingContent = {
+                Icon(
+                    imageVector = Icons.Outlined.PhoneCallback,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            },
+            headlineContent = { Text(stringResource(R.string.settings_record_on_answer), style = MaterialTheme.typography.bodyMedium) },
+            supportingContent = { Text(stringResource(R.string.settings_record_on_answer_desc), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) },
+            trailingContent = {
+                Switch(checked = recordOnAnswer, onCheckedChange = { actions.setRecordOnAnswer(it) })
+            },
+            colors = ListItemDefaults.colors(containerColor = Color.Transparent)
+        )
+        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
         ListItem(
             modifier = Modifier.clickable {
                 if (appLockEnabled) {
@@ -1013,6 +1067,62 @@ private fun RecordingSection(
         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
         SectionListItem(icon = storageIcon, headline = stringResource(R.string.settings_recording_folder_label), supporting = storageSupportingText, supportingColor = MaterialTheme.colorScheme.primary, onClick = onStorageClick)
         SectionListItem(icon = Icons.Outlined.DriveFileRenameOutline, headline = stringResource(R.string.settings_file_name_template), supporting = fileNameFormat, supportingColor = MaterialTheme.colorScheme.primary, onClick = { showFileNameFormatDialog = true })
+    }
+
+    // Call detection method
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(start = 4.dp, bottom = 2.dp)) {
+            Box(modifier = Modifier.size(24.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer), contentAlignment = Alignment.Center) {
+                Icon(imageVector = Icons.Outlined.SettingsPhone, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(14.dp))
+            }
+            Text(text = stringResource(R.string.settings_call_detection_method), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+        }
+        Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow), elevation = CardDefaults.cardElevation(0.dp)) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                val detectionOptions = listOf(
+                    OptionItem(AppPreferences.CallDetectionMode.PHONE_STATE.key, stringResource(R.string.settings_call_detection_phone_state), description = stringResource(R.string.settings_call_detection_phone_state_desc)),
+                    OptionItem(AppPreferences.CallDetectionMode.IN_CALL_SERVICE.key, stringResource(R.string.settings_call_detection_in_call_service), description = stringResource(R.string.settings_call_detection_in_call_service_desc))
+                )
+                M3DropdownField(
+                    label = stringResource(R.string.settings_call_detection_method),
+                    selected = detectionOptions.find { it.key == callDetectionMode.key } ?: detectionOptions.first(),
+                    options = detectionOptions,
+                    onOptionSelected = { actions.setCallDetectionMode(AppPreferences.CallDetectionMode.fromKey(it.key)) }
+                )
+                AnimatedVisibility(visible = callDetectionMode == AppPreferences.CallDetectionMode.IN_CALL_SERVICE, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp)
+                            .clickable(enabled = !hasManageOngoingCallsPermission && !isGrantingPermission) {
+                                isGrantingPermission = true
+                                actions.grantInCallServicePermission { granted ->
+                                    hasManageOngoingCallsPermission = granted
+                                    isGrantingPermission = false
+                                }
+                            }
+                    ) {
+                        Icon(
+                            imageVector = if (hasManageOngoingCallsPermission) Icons.Outlined.CheckCircle else Icons.Outlined.Warning,
+                            contentDescription = null,
+                            tint = if (hasManageOngoingCallsPermission) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = when {
+                                hasManageOngoingCallsPermission -> stringResource(R.string.settings_call_detection_permission_granted)
+                                isGrantingPermission -> stringResource(R.string.settings_call_detection_grant_permission)
+                                else -> stringResource(R.string.settings_call_detection_permission_missing)
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (hasManageOngoingCallsPermission) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+        }
     }
 
     // Incoming
@@ -1446,8 +1556,10 @@ private fun SettingsScreenPreview() {
         val mockContext = LocalContext.current
         val dummyPreferences = AppPreferences(mockContext)
         val dummyActions = object : SettingsActions {
+            override fun setCallRecordingEnabled(enabled: Boolean) {}
             override fun setAutoRecordIncoming(enabled: Boolean) {}
             override fun setAutoRecordOutgoing(enabled: Boolean) {}
+            override fun setRecordOnAnswer(enabled: Boolean) {}
             override fun setVibrationEnabled(enabled: Boolean) {}
             override fun setIgnoreAnonymousIncoming(enabled: Boolean) {}
             override fun setIgnoreCrossCountryIncoming(enabled: Boolean) {}
@@ -1460,6 +1572,7 @@ private fun SettingsScreenPreview() {
             override fun setThemeMode(mode: AppPreferences.ThemeMode) {}
             override fun setDynamicColorEnabled(enabled: Boolean) {}
             override fun setShowToastsEnabled(enabled: Boolean) {}
+            override fun setRecordingNotificationsEnabled(enabled: Boolean) {}
             override fun setAppLanguage(languageCode: String) {}
             override fun setLoggingEnabled(enabled: Boolean) {}
             override fun setDebugEnabled(enabled: Boolean) {}
@@ -1486,6 +1599,10 @@ private fun SettingsScreenPreview() {
             override fun disableAppLock() {}
             override fun verifyAppLockSecret(secret: String): Boolean = true
             override fun setRecordCallsFromApp(target: AppCallTarget, enabled: Boolean) {}
+            override fun setCallDetectionMode(mode: AppPreferences.CallDetectionMode) {}
+            override fun setPostRecordingFileActionsNotificationEnabled(enabled: Boolean) {}
+            override fun hasManageOngoingCallsPermission(): Boolean = false
+            override fun grantInCallServicePermission(onResult: (Boolean) -> Unit) { onResult(false) }
         }
         SettingsContent(preferences = dummyPreferences, updateTrigger = 0, actions = dummyActions, contactPickerState = null, onStorageClick = {}, onOpenContactsIncoming = {}, onOpenContactsOutgoing = {}, onConfirmContacts = {}, onDismissContacts = {}, onExportLogs = {}, onBack = {})
     }
