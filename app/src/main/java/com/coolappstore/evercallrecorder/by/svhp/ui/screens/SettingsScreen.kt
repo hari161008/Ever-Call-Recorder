@@ -638,6 +638,7 @@ private fun AppearanceSection(preferences: AppPreferences, updateTrigger: Int, a
     val isPostRecordingNotificationEnabled = remember(updateTrigger) { preferences.isPostRecordingFileActionsNotificationEnabled() }
     val isShowToastsEnabled  = remember(updateTrigger) { preferences.isShowToastsEnabled() }
     val isVibrationEnabled   = remember(updateTrigger) { preferences.isVibrationEnabled() }
+    val isScrollHapticsEnabled = remember(updateTrigger) { preferences.isScrollHapticsEnabled() }
     val accentArgb           = remember(updateTrigger) { preferences.getAccentColor() }
 
     SettingsSection(title = stringResource(R.string.settings_section_appearance), icon = Icons.Outlined.Palette) {
@@ -682,6 +683,11 @@ private fun AppearanceSection(preferences: AppPreferences, updateTrigger: Int, a
         )
         ToggleListItem(label = stringResource(R.string.settings_show_toasts), checked = isShowToastsEnabled, onCheckedChange = { actions.setShowToastsEnabled(it) })
         ToggleListItem(label = stringResource(R.string.settings_vibration_enabled), checked = isVibrationEnabled, onCheckedChange = { actions.setVibrationEnabled(it) })
+        ToggleListItem(
+            label = stringResource(R.string.settings_scroll_haptics),
+            checked = isScrollHapticsEnabled,
+            onCheckedChange = { actions.setScrollHapticsEnabled(it) }
+        )
     }
 }
 
@@ -969,7 +975,7 @@ private fun RecordingSection(
     val ignoredContactsOutgoingCount = remember(updateTrigger) { preferences.getIgnoredContactsOutgoing().size }
     var showFileNameFormatDialog by remember { mutableStateOf(false) }
 
-    val recordOnAnswer = remember(updateTrigger) { preferences.isRecordOnAnswerEnabled() }
+    var showRecordOnAnswerDialerPromoDialog by remember { mutableStateOf(false) }
 
     val appLockEnabled = remember(updateTrigger) { preferences.isAppLockEnabled() }
     val appLockMethod  = remember(updateTrigger) { preferences.getAppLockMethod() }
@@ -998,6 +1004,7 @@ private fun RecordingSection(
 
     SettingsSection(title = stringResource(R.string.settings_section_recording), icon = Icons.Outlined.FiberManualRecord) {
         ListItem(
+            modifier = Modifier.clickable { showRecordOnAnswerDialerPromoDialog = true },
             leadingContent = {
                 Icon(
                     imageVector = Icons.Outlined.PhoneCallback,
@@ -1008,9 +1015,6 @@ private fun RecordingSection(
             },
             headlineContent = { Text(stringResource(R.string.settings_record_on_answer), style = MaterialTheme.typography.bodyMedium) },
             supportingContent = { Text(stringResource(R.string.settings_record_on_answer_desc), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) },
-            trailingContent = {
-                Switch(checked = recordOnAnswer, onCheckedChange = { actions.setRecordOnAnswer(it) })
-            },
             colors = ListItemDefaults.colors(containerColor = Color.Transparent)
         )
         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
@@ -1172,6 +1176,27 @@ private fun RecordingSection(
 
     if (showFileNameFormatDialog) {
         FileNameFormatDialog(initialFormat = fileNameFormat, onConfirm = { format -> actions.setFileNameTemplate(format); showFileNameFormatDialog = false }, onDismiss = { showFileNameFormatDialog = false })
+    }
+
+    if (showRecordOnAnswerDialerPromoDialog) {
+        AlertDialog(
+            onDismissRequest = { showRecordOnAnswerDialerPromoDialog = false },
+            icon = { Icon(Icons.Outlined.PhoneCallback, contentDescription = null) },
+            text = { Text(stringResource(R.string.settings_record_on_answer_dialer_promo)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showRecordOnAnswerDialerPromoDialog = false
+                    context.openUrlInBrowser("https://hari161008.github.io/Website-For-Everlasting-Android-Tweak/Ratings%20Reviews/Ever%20Dialer/Ever%20Dialer.html")
+                }) {
+                    Text(stringResource(R.string.general_download))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRecordOnAnswerDialerPromoDialog = false }) {
+                    Text(stringResource(R.string.general_close))
+                }
+            }
+        )
     }
 
     if (showAppCallRecordingUnavailableDialog) {
@@ -1573,13 +1598,14 @@ private fun SettingsScreenPreview() {
             override fun setDynamicColorEnabled(enabled: Boolean) {}
             override fun setShowToastsEnabled(enabled: Boolean) {}
             override fun setRecordingNotificationsEnabled(enabled: Boolean) {}
+            override fun setScrollHapticsEnabled(enabled: Boolean) {}
             override fun setAppLanguage(languageCode: String) {}
             override fun setLoggingEnabled(enabled: Boolean) {}
             override fun setDebugEnabled(enabled: Boolean) {}
             override fun setDebugCallerNumber(number: String) {}
             override fun triggerDebugAction(action: DebugAction) {}
             override fun exportLogs(uri: Uri) {}
-            override fun getAppVersion(): String = "Version 3.0.0 (Mock)"
+            override fun getAppVersion(): String = "Version 4.0.0 (Mock)"
             override fun setShizukuAutoManageEnabled(enabled: Boolean) {}
             override fun setShizukuStartOnRecordEnabled(enabled: Boolean) {}
             override fun setShizukuKeepAliveEnabled(enabled: Boolean) {}

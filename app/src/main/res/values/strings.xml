@@ -12,6 +12,7 @@
     <!-- ========================================== -->
     <string name="app_name" translatable="false">Ever Call Recorder</string>
     <string name="general_close">Close</string>
+    <string name="general_download">Download</string>
     <string name="general_continue">Continue</string>
     <string name="general_ok">OK</string>
     <string name="general_cancel">Cancel</string>
@@ -115,6 +116,7 @@
     <!-- Record on Answer -->
     <string name="settings_record_on_answer">Record Only When Call Answered</string>
     <string name="settings_record_on_answer_desc">Start recording only after the call is answered</string>
+    <string name="settings_record_on_answer_dialer_promo">You need to download Ever Dialer to proceed.</string>
     <!-- Accent Color -->
     <string name="settings_accent_color">Accent Color</string>
     <string name="settings_accent_color_hex">Hex Code</string>
@@ -186,6 +188,7 @@
     <string name="settings_dynamic_color">Dynamic Theme Color</string>
     <string name="settings_recording_notifications">Enable recording notifications</string>
     <string name="settings_show_toasts">Show Toast Notifications</string>
+    <string name="settings_scroll_haptics">Scroll Haptics</string>
     <string name="settings_vibration_enabled">Vibrate on start/stop</string>
 
     <string name="settings_theme_mode_system">System default</string>

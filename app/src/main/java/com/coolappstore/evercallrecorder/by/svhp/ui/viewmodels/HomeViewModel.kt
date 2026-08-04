@@ -1,14 +1,10 @@
 package com.coolappstore.evercallrecorder.by.svhp.ui.viewmodels
 
 import android.app.Application
-import android.content.ContentValues
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.Uri
-import android.os.Build
-import android.os.Environment
 import android.provider.ContactsContract
-import android.provider.MediaStore
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.content.FileProvider
@@ -198,161 +194,6 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun getNote(uri: Uri)                = notesPrefs.getString(uri.toString(), "") ?: ""
     fun saveNote(uri: Uri, note: String) = notesPrefs.edit().putString(uri.toString(), note).apply()
-
-    /**
-     * Copies the currently selected recordings into [destinationFolderUri], a SAF folder picked
-     * by the user specifically for this export. Works regardless of the configured storage mode
-     * (SAF folder or private app storage) since it reads through the standard [ContentResolver],
-     * which both [RecordingItem.uri] sources support. This is the only way to get a copy of a
-     * privately-stored recording into a location any file manager (or other app) can reach.
-     */
-    fun saveSelectedToFolder(context: Context, destinationFolderUri: Uri) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val toSave      = selectedUris.value.toSet()
-            val itemsByUri  = _allRecordings.value.associateBy { it.uri }
-            val destDir     = DocumentFile.fromTreeUri(context, destinationFolderUri)
-            var successCount = 0
-            var failureCount = 0
-
-            if (destDir != null && destDir.exists() && destDir.canWrite()) {
-                toSave.forEach { uri ->
-                    val item = itemsByUri[uri]
-                    val name = item?.displayName?.takeIf { it.isNotBlank() } ?: (uri.lastPathSegment ?: "recording_${System.currentTimeMillis()}")
-                    val mime = context.contentResolver.getType(uri) ?: "audio/*"
-                    try {
-                        val targetFile = destDir.createFile(mime, name)
-                        if (targetFile != null) {
-                            context.contentResolver.openInputStream(uri)?.use { input ->
-                                context.contentResolver.openOutputStream(targetFile.uri)?.use { output ->
-                                    input.copyTo(output)
-                                }
-                            }
-                            successCount++
-                        } else {
-                            failureCount++
-                        }
-                    } catch (e: Exception) {
-                        failureCount++
-                    }
-                }
-            } else {
-                failureCount = toSave.size
-            }
-
-            withContext(Dispatchers.Main) {
-                if (preferences.isShowToastsEnabled()) {
-                    val message = when {
-                        successCount == 0 -> "Failed to save recordings"
-                        failureCount == 0 -> "Saved $successCount recording${if (successCount != 1) "s" else ""}"
-                        else              -> "Saved $successCount, failed to save $failureCount"
-                    }
-                    android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-    }
-
-    /**
-     * Copies the currently selected recordings into [directory], a plain [java.io.File] path
-     * chosen through the in-app file manager. Uses direct stream I/O (no SAF) so it works
-     * immediately without requiring an additional system folder-picker round-trip.
-     */
-    fun saveSelectedToDirectory(context: Context, directory: java.io.File) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val toSave     = selectedUris.value.toSet()
-            val itemsByUri = _allRecordings.value.associateBy { it.uri }
-            var successCount = 0
-            var failureCount = 0
-
-            val privateAuthority = com.coolappstore.evercallrecorder.by.svhp.system.storage.SafHelper
-                .getPrivateStorageAuthority(context)
-            val privateDir = com.coolappstore.evercallrecorder.by.svhp.system.storage.SafHelper
-                .getPrivateStorageDir(context)
-
-            toSave.forEach { uri ->
-                val item    = itemsByUri[uri]
-                val rawName = item?.displayName?.takeIf { it.isNotBlank() }
-                    ?: (uri.lastPathSegment?.substringAfterLast('/') ?: "recording_${System.currentTimeMillis()}")
-
-                // Derive MIME type from extension so it's always correct regardless of
-                // how the ContentResolver resolves a FileProvider URI.
-                val ext  = rawName.substringAfterLast('.', "").lowercase()
-                val mime = when (ext) {
-                    "m4a"  -> "audio/mp4"
-                    "aac"  -> "audio/aac"
-                    "mp3"  -> "audio/mpeg"
-                    "opus" -> "audio/opus"
-                    "ogg"  -> "audio/ogg"
-                    "flac" -> "audio/flac"
-                    "wav"  -> "audio/wav"
-                    else   -> "audio/webm"
-                }
-
-                try {
-                    var copied = false
-
-                    // For private-storage recordings the URI is a FileProvider content:// URI.
-                    // Opening it via ContentResolver on a background thread can silently return
-                    // null or throw on newer Android versions, so we resolve the real File and
-                    // read it directly — we always have permission to our own filesDir.
-                    val inputStream: java.io.InputStream? =
-                        if (uri.scheme == "content" && uri.authority == privateAuthority) {
-                            val fileName = uri.lastPathSegment?.substringAfterLast('/') ?: rawName
-                            val srcFile  = java.io.File(privateDir, fileName)
-                            if (srcFile.exists()) srcFile.inputStream() else null
-                        } else {
-                            context.contentResolver.openInputStream(uri)
-                        }
-
-                    inputStream?.use { input ->
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            val externalRoot = Environment.getExternalStorageDirectory().absolutePath
-                            val rel = directory.absolutePath
-                                .removePrefix(externalRoot)
-                                .trimStart('/')
-                            val relativePath = if (rel.isEmpty()) "Download" else rel
-                            val cv = ContentValues().apply {
-                                put(MediaStore.Downloads.DISPLAY_NAME, rawName)
-                                put(MediaStore.Downloads.MIME_TYPE, mime)
-                                put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
-                            }
-                            val outUri = context.contentResolver.insert(
-                                MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv
-                            )
-                            outUri?.let { dest ->
-                                context.contentResolver.openOutputStream(dest)?.use { output ->
-                                    input.copyTo(output)
-                                    copied = true
-                                }
-                            }
-                        } else {
-                            if (directory.exists() || directory.mkdirs()) {
-                                val targetFile = java.io.File(directory, rawName)
-                                java.io.FileOutputStream(targetFile).use { output ->
-                                    input.copyTo(output)
-                                    copied = true
-                                }
-                            }
-                        }
-                    }
-                    if (copied) successCount++ else failureCount++
-                } catch (_: Exception) {
-                    failureCount++
-                }
-            }
-
-            withContext(Dispatchers.Main) {
-                if (preferences.isShowToastsEnabled()) {
-                    val message = when {
-                        successCount == 0 -> "Failed to save recordings"
-                        failureCount == 0 -> "Saved $successCount recording${if (successCount != 1) "s" else ""}"
-                        else              -> "Saved $successCount, failed to save $failureCount"
-                    }
-                    android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-    }
 
     private fun isFavourite(uri: Uri) = favPrefs.getBoolean(uri.toString(), false)
 

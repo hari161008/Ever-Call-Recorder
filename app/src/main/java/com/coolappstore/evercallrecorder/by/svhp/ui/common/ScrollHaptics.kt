@@ -15,10 +15,8 @@ import androidx.compose.ui.unit.dp
 import com.coolappstore.evercallrecorder.by.svhp.data.AppPreferences
 
 /**
- * Light haptic feedback while scrolling long lists (Recordings, Settings), gated by this app's
- * own "Vibrate on start/stop" preference (the same [AppPreferences.isVibrationEnabled] switch
- * used elsewhere in the app) — this standalone app has no separate scroll-haptics setting of
- * its own.
+ * Light haptic feedback while scrolling long lists (Recordings, Settings), gated by its own
+ * dedicated "Scroll haptics" toggle (Settings → Appearance), off by default.
  */
 private const val DEFAULT_STRENGTH = 60
 
@@ -41,8 +39,8 @@ private fun performScrollHapticTick(context: Context, amplitude: Int) {
 }
 
 /**
- * Light haptic "tick" while scrolling a [LazyListState]-backed list, gated by this app's own
- * "Vibrate on start/stop" preference (Settings → Appearance).
+ * Light haptic "tick" while scrolling a [LazyListState]-backed list, gated by its own
+ * "Scroll haptics" preference (Settings → Appearance), off by default.
  */
 @Composable
 fun ScrollHapticsEffect(listState: LazyListState) {
@@ -74,7 +72,7 @@ fun ScrollHapticsEffect(listState: LazyListState) {
             }
             val delta = kotlin.math.abs(absolutePx - lastAbsolutePx)
             lastAbsolutePx = absolutePx
-            if (!AppPreferences(context).isVibrationEnabled()) {
+            if (!AppPreferences(context).isScrollHapticsEnabled()) {
                 hapticBucket = 0f
                 return@collect
             }

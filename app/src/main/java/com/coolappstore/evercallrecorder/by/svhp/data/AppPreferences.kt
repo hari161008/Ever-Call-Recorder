@@ -36,7 +36,7 @@ class AppPreferences(private val context: Context) {
         const val VIBRATION_ENABLED = true
         const val AUTO_RECORD_INCOMING = true
         const val AUTO_RECORD_OUTGOING = true
-        const val RECORD_ON_ANSWER = true
+        const val RECORD_ON_ANSWER = false
         const val IGNORE_ANONYMOUS_INCOMING = false
         const val IGNORE_CROSS_COUNTRY_INCOMING = false
         const val IGNORE_CROSS_COUNTRY_OUTGOING = false
@@ -58,6 +58,7 @@ class AppPreferences(private val context: Context) {
         const val DYNAMIC_COLOR = true
         const val SHOW_TOASTS = true
         const val RECORDING_NOTIFICATIONS_ENABLED = true
+        const val SCROLL_HAPTICS_ENABLED = false
         const val SHIZUKU_AUTO_MANAGE = false
         const val SHIZUKU_START_ON_RECORD = false
         const val SHIZUKU_KEEP_ALIVE = false
@@ -114,6 +115,7 @@ class AppPreferences(private val context: Context) {
         DYNAMIC_COLOR("dynamic_color"),
         SHOW_TOASTS("show_toasts"),
         RECORDING_NOTIFICATIONS_ENABLED("recording_notifications_enabled"),
+        SCROLL_HAPTICS_ENABLED("scroll_haptics_enabled"),
         SHIZUKU_AUTO_MANAGE("shizuku_auto_manage"),
         SHIZUKU_START_ON_RECORD("shizuku_start_on_record"),
         SHIZUKU_KEEP_ALIVE("shizuku_keep_alive"),
@@ -253,7 +255,10 @@ class AppPreferences(private val context: Context) {
     fun setAutoRecordIncomingEnabled(enabled: Boolean) = setBoolean(Key.AUTO_RECORD_INCOMING, enabled)
     fun isAutoRecordOutgoingEnabled() = getBoolean(Key.AUTO_RECORD_OUTGOING, DefaultsValue.AUTO_RECORD_OUTGOING)
     fun setAutoRecordOutgoingEnabled(enabled: Boolean) = setBoolean(Key.AUTO_RECORD_OUTGOING, enabled)
-    fun isRecordOnAnswerEnabled() = getBoolean(Key.RECORD_ON_ANSWER, DefaultsValue.RECORD_ON_ANSWER)
+    /** This feature is exclusive to Ever Dialer (see Settings → "Record when Call is Answered",
+     *  which now only shows a promo to download that app) and always stays off in this
+     *  standalone app, regardless of any value stored from before this row was locked. */
+    fun isRecordOnAnswerEnabled() = false
     fun setRecordOnAnswerEnabled(enabled: Boolean) = setBoolean(Key.RECORD_ON_ANSWER, enabled)
     fun isIgnoreAnonymousIncomingEnabled() = getBoolean(Key.IGNORE_ANONYMOUS_INCOMING, DefaultsValue.IGNORE_ANONYMOUS_INCOMING)
     fun setIgnoreAnonymousIncomingEnabled(enabled: Boolean) = setBoolean(Key.IGNORE_ANONYMOUS_INCOMING, enabled)
@@ -291,6 +296,8 @@ class AppPreferences(private val context: Context) {
     fun setShowToastsEnabled(enabled: Boolean) = setBoolean(Key.SHOW_TOASTS, enabled)
     fun isRecordingNotificationsEnabled() = getBoolean(Key.RECORDING_NOTIFICATIONS_ENABLED, DefaultsValue.RECORDING_NOTIFICATIONS_ENABLED)
     fun setRecordingNotificationsEnabled(enabled: Boolean) = setBoolean(Key.RECORDING_NOTIFICATIONS_ENABLED, enabled)
+    fun isScrollHapticsEnabled() = getBoolean(Key.SCROLL_HAPTICS_ENABLED, DefaultsValue.SCROLL_HAPTICS_ENABLED)
+    fun setScrollHapticsEnabled(enabled: Boolean) = setBoolean(Key.SCROLL_HAPTICS_ENABLED, enabled)
     fun isShizukuAutoManageEnabled() = getBoolean(Key.SHIZUKU_AUTO_MANAGE, DefaultsValue.SHIZUKU_AUTO_MANAGE)
     fun setShizukuAutoManageEnabled(enabled: Boolean) = setBoolean(Key.SHIZUKU_AUTO_MANAGE, enabled)
     fun isShizukuStartOnRecordEnabled() = getBoolean(Key.SHIZUKU_START_ON_RECORD, DefaultsValue.SHIZUKU_START_ON_RECORD)

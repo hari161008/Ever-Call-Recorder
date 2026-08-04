@@ -44,6 +44,7 @@ interface SettingsActions {
     fun setDynamicColorEnabled(enabled: Boolean)
     fun setShowToastsEnabled(enabled: Boolean)
     fun setRecordingNotificationsEnabled(enabled: Boolean)
+    fun setScrollHapticsEnabled(enabled: Boolean)
     fun setAppLanguage(languageCode: String)
     fun setLoggingEnabled(enabled: Boolean)
     fun setDebugEnabled(enabled: Boolean)
@@ -135,6 +136,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             .createNotificationChannels()
         refresh()
     }
+    override fun setScrollHapticsEnabled(enabled: Boolean) { preferences.setScrollHapticsEnabled(enabled); refresh() }
     override fun setAccentColor(argb: Int) { preferences.setAccentColor(argb); refresh() }
     override fun setAutoDeleteByTimeEnabled(enabled: Boolean)  { preferences.setAutoDeleteByTimeEnabled(enabled); refresh() }
     override fun setAutoDeleteByTimeValue(value: Int)          { preferences.setAutoDeleteByTimeValue(value); refresh() }
